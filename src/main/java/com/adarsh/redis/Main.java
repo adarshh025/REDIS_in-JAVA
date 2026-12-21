@@ -8,9 +8,7 @@ import com.adarsh.redis.server.RedisServer;
 import com.adarsh.redis.storage.InMemoryStore;
 
 /**
- * Entry point for the Redis-in-Java server.
- *
- * <p>Author: Adarsh Aher (https://github.com/adarshh025)
+ * Server entrypoint.
  */
 public class Main {
 

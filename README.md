@@ -1,81 +1,66 @@
 # Redis in Java
 
-A Redis-compatible, multi-threaded in-memory key-value server built from scratch in **Java 17** with zero runtime dependencies.
+A Redis-compatible in-memory key-value server built from scratch in Java 17 with no external runtime dependencies.
 
-**Author:** Adarsh Aher  
-**GitHub:** [@adarshh025](https://github.com/adarshh025)  
-**License:** [MIT](LICENSE)
-
----
+Author: Adarsh Aher ([@adarshh025](https://github.com/adarshh025))  
+License: [MIT](LICENSE)
 
 ## Features
 
-- **TCP Server & Concurrency:** Handles multiple simultaneous clients over RESP2 (plus inline commands for quick `telnet`/`nc` testing).
-- **RESP2 Codec:** Streaming parser and serializer supporting simple strings, errors, integers, bulk strings, null values, arrays, and binary RDB payloads with exact byte-offset tracking.
-- **In-Memory Storage & TTL Expiration:** Thread-safe `ConcurrentHashMap` store supporting both lazy expiration on access and active background eviction (`EX`, `PX`, `EXPIRE`, `PEXPIRE`, `PTTL`).
-- **Core Commands:** `PING`, `ECHO`, `SET`, `GET`, `INCR`, `DEL`, `EXISTS`, `KEYS`, `TYPE`, `INFO`.
-- **Lists:** `LPUSH`, `RPUSH`, `LPOP`, `RPOP`, `LLEN`, `LRANGE`, `BLPOP` (blocking pop with timeout).
-- **Transactions & Optimistic Locking:** `MULTI`, `EXEC`, `DISCARD`, `WATCH`, `UNWATCH` using per-key version tracking.
-- **Pub/Sub Messaging:** `SUBSCRIBE`, `UNSUBSCRIBE`, `PUBLISH`.
-- **Master–Replica Replication:**
-  - `--replicaof <host> <port>` startup mode
-  - Full handshake (`PING` → `REPLCONF` → `PSYNC ? -1` → empty RDB full resync)
-  - Write command propagation with byte-offset tracking
-  - `REPLCONF GETACK *` / `REPLCONF ACK <offset>` and `WAIT <numreplicas> <timeout>`
-- **Container & Deployment Ready:** Includes `Dockerfile`, `docker-compose.yml` (master + replica setup), and Kubernetes manifest under `k8s/`.
+- Multi-threaded TCP server speaking RESP2 (plus basic inline commands for `telnet`/`nc`)
+- In-memory key-value store backed by `ConcurrentHashMap`
+- TTL expiration with both lazy expiry on read and a background cleanup task (`EX`, `PX`, `EXPIRE`, `PEXPIRE`, `PTTL`)
+- Basic commands: `PING`, `ECHO`, `SET`, `GET`, `INCR`, `DEL`, `EXISTS`, `KEYS`, `TYPE`, `INFO`
+- Lists: `LPUSH`, `RPUSH`, `LPOP`, `RPOP`, `LLEN`, `LRANGE`, `BLPOP`
+- Transactions with optimistic locking: `MULTI`, `EXEC`, `DISCARD`, `WATCH`, `UNWATCH`
+- Pub/Sub: `SUBSCRIBE`, `UNSUBSCRIBE`, `PUBLISH`
+- Master-replica replication (`--replicaof <host> <port>`, `REPLCONF`, `PSYNC` with empty RDB resync, command propagation, offset tracking, `WAIT`)
+- `Dockerfile`, `docker-compose.yml` (master + replica), and Kubernetes manifests in `k8s/`
 
----
+## Project Layout
 
-## Project Structure
+- `src/main/java/com/adarsh/redis/Main.java` - entrypoint and wiring
+- `src/main/java/com/adarsh/redis/config/ServerConfig.java` - CLI flag parsing (`--port`, `--replicaof`)
+- `src/main/java/com/adarsh/redis/protocol/` - RESP2 types, streaming parser, and serializer
+- `src/main/java/com/adarsh/redis/storage/` - `InMemoryStore`, TTL handling, lists, and key versioning
+- `src/main/java/com/adarsh/redis/command/CommandDispatcher.java` - command handlers, transactions, replication hooks
+- `src/main/java/com/adarsh/redis/pubsub/PubSubBroker.java` - channel subscriptions and publishing
+- `src/main/java/com/adarsh/redis/replication/` - master replication manager and replica sync client
+- `src/main/java/com/adarsh/redis/server/` - TCP accept loop and per-client session state
+- `src/test/java/com/adarsh/redis/` - JUnit 5 unit and integration tests
 
-```text
-src/
-├── main/java/com/adarsh/redis/
-│   ├── Main.java                       # Server bootstrap & wiring
-│   ├── config/ServerConfig.java        # CLI flags (--port, --replicaof)
-│   ├── protocol/                       # RESP2 types, parser, serializer
-│   ├── storage/                        # ConcurrentHashMap store, TTL, lists, versioning
-│   ├── command/CommandDispatcher.java  # Command routing, transactions, replication hooks
-│   ├── pubsub/PubSubBroker.java        # Channel subscriptions & message fan-out
-│   ├── replication/                    # Master propagation, WAIT, replica client handshake
-│   └── server/                         # TCP server & per-client session state
-└── test/java/com/adarsh/redis/         # Unit & end-to-end integration tests (JUnit 5)
-k8s/redis-deployment.yaml               # Kubernetes Deployment & Service
-Dockerfile                              # Multi-stage Java 17 image build
-docker-compose.yml                      # Local master + replica cluster
-```
+## Requirements
 
----
-
-## Quick Start
-
-### Prerequisites
 - Java 17+
 - Maven 3.9+
 
-### Build & Run Tests
+## Build and Run
+
+Build the jar and run the tests:
+
 ```bash
-mvn test package
+mvn clean package
 ```
 
-### Start as Master (default port `6379`)
+Start a master on port `6379`:
+
 ```bash
 java -jar target/redis-in-java.jar --port 6379
 ```
 
-### Start as Replica
+Start a replica connected to that master:
+
 ```bash
 java -jar target/redis-in-java.jar --port 6380 --replicaof 127.0.0.1 6379
 ```
 
-### Run with Docker Compose (Master + Replica)
+Or run both with Docker Compose:
+
 ```bash
 docker compose up --build
 ```
 
----
-
-## Example Commands (with `redis-cli`)
+## Example Usage
 
 ```bash
 redis-cli -p 6379 PING
@@ -85,8 +70,6 @@ redis-cli -p 6379 RPUSH tasks build test ship
 redis-cli -p 6379 LRANGE tasks 0 -1
 redis-cli -p 6379 INFO replication
 ```
-
----
 
 ## Screenshots
 
