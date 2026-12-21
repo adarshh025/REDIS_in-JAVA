@@ -51,8 +51,9 @@ public class RedisServer implements AutoCloseable {
         this.serverSocket.setReuseAddress(true);
         this.running = true;
 
+        String modeLabel = config.isReplica() ? "replica" : "master";
         System.out.println("Redis-in-Java server by Adarsh Aher listening on port "
-                + serverSocket.getLocalPort() + " (" + replicationManager.getRole() + ")");
+                + serverSocket.getLocalPort() + " (" + modeLabel + ")");
 
         if (config.isReplica()) {
             this.replicaClient = new ReplicaClient(config, replicationManager, dispatcher);

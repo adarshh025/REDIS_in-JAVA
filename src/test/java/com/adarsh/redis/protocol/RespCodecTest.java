@@ -48,6 +48,43 @@ class RespCodecTest {
         assertArrayEquals(payload, parser.readRdbPayload());
     }
 
+    @Test
+    void binarySafeBulkStringWithCrlfAndNulls() throws IOException {
+        byte[] binary = new byte[]{0x00, 0x0d, 0x0a, (byte) 0xff, 0x42};
+        byte[] wire = RespSerializer.serialize(RespValue.bulkBytes(binary));
+        RespParser parser = new RespParser(new ByteArrayInputStream(wire));
+        assertArrayEquals(binary, parser.readValue().asBytes());
+
+        byte[] nullWire = RespSerializer.serialize(RespValue.NULL_BULK);
+        assertEquals(RespValue.NULL_BULK, new RespParser(new ByteArrayInputStream(nullWire)).readValue());
+    }
+
+    @Test
+    void parsePipelinedCommandsFromFragmentedStream() throws IOException {
+        byte[] cmd1 = RespSerializer.serializeCommand("SET", "a", "1");
+        byte[] cmd2 = RespSerializer.serializeCommand("GET", "a");
+        byte[] combined = new byte[cmd1.length + cmd2.length];
+        System.arraycopy(cmd1, 0, combined, 0, cmd1.length);
+        System.arraycopy(cmd2, 0, combined, cmd1.length, cmd2.length);
+
+        // Simulate 1-byte-at-a-time fragmented TCP stream
+        java.io.InputStream oneByteStream = new ByteArrayInputStream(combined) {
+            @Override
+            public synchronized int read(byte[] b, int off, int len) {
+                return super.read(b, off, Math.min(len, 1));
+            }
+        };
+        RespParser parser = new RespParser(oneByteStream);
+        RespParser.ParsedCommand first = parser.readCommand();
+        RespParser.ParsedCommand second = parser.readCommand();
+
+        assertNotNull(first);
+        assertNotNull(second);
+        assertEquals(List.of("SET", "a", "1"), first.args());
+        assertEquals(List.of("GET", "a"), second.args());
+        assertNull(parser.readCommand());
+    }
+
     private RespValue parse(String raw) throws IOException {
         return new RespParser(new ByteArrayInputStream(raw.getBytes(StandardCharsets.UTF_8))).readValue();
     }

@@ -85,9 +85,78 @@ class RedisServerIntegrationTest {
                     assertTrue(replicaClient.send("INFO", "replication").asString().contains("role:slave"));
 
                     assertEquals(RespValue.OK, masterClient.send("SET", "replicated", "yes"));
+                    assertEquals(RespValue.integer(3), masterClient.send("RPUSH", "tasks", "build", "test", "ship"));
+                    assertEquals(RespValue.OK, masterClient.send("MULTI"));
+                    assertEquals(RespValue.QUEUED, masterClient.send("INCR", "hits"));
+                    assertEquals(RespValue.QUEUED, masterClient.send("INCR", "hits"));
+                    assertEquals(List.of(RespValue.integer(1), RespValue.integer(2)),
+                            masterClient.send("EXEC").asArray());
+
                     assertEquals(RespValue.integer(1), masterClient.send("WAIT", "1", "2000"));
                     assertEquals(RespValue.bulkString("yes"), replicaClient.send("GET", "replicated"));
+                    assertEquals(List.of(
+                            RespValue.bulkString("build"),
+                            RespValue.bulkString("test"),
+                            RespValue.bulkString("ship")),
+                            replicaClient.send("LRANGE", "tasks", "0", "-1").asArray());
+                    assertEquals(RespValue.bulkString("2"), replicaClient.send("GET", "hits"));
                 }
+            }
+        }
+    }
+
+    @Test
+    void errorHandlingDiscardAndTypeChecks() throws Exception {
+        try (StartedServer server = startServer(new ServerConfig(0, null, -1))) {
+            try (TestClient client = new TestClient(server.server.getBoundPort())) {
+                assertEquals(RespValue.OK, client.send("SET", "name", "Adarsh"));
+                assertEquals(com.adarsh.redis.protocol.RespType.ERROR,
+                        client.send("INCR", "name").getType());
+                assertEquals(com.adarsh.redis.protocol.RespType.ERROR,
+                        client.send("LRANGE", "name", "0", "-1").getType());
+                assertEquals(com.adarsh.redis.protocol.RespType.ERROR,
+                        client.send("EXEC").getType());
+
+                assertEquals(RespValue.OK, client.send("MULTI"));
+                assertEquals(RespValue.QUEUED, client.send("SET", "name", "changed"));
+                assertEquals(RespValue.OK, client.send("DISCARD"));
+                assertEquals(RespValue.bulkString("Adarsh"), client.send("GET", "name"));
+
+                // Unquoted trailing token fails syntax check (SET option parser rejects unknown option)
+                assertEquals(com.adarsh.redis.protocol.RespType.ERROR,
+                        client.send("SET", "author", "Adarsh", "Aher").getType());
+            }
+        }
+    }
+
+    @Test
+    void concurrentClientsIncrementAtomically() throws Exception {
+        try (StartedServer server = startServer(new ServerConfig(0, null, -1))) {
+            int port = server.server.getBoundPort();
+            int threads = 8;
+            int incrementsPerThread = 25;
+            java.util.concurrent.ExecutorService pool = java.util.concurrent.Executors.newFixedThreadPool(threads);
+            java.util.List<java.util.concurrent.Future<?>> futures = new java.util.ArrayList<>();
+
+            for (int t = 0; t < threads; t++) {
+                futures.add(pool.submit(() -> {
+                    try (TestClient client = new TestClient(port)) {
+                        for (int i = 0; i < incrementsPerThread; i++) {
+                            client.send("INCR", "shared");
+                        }
+                    } catch (IOException e) {
+                        throw new RuntimeException(e);
+                    }
+                }));
+            }
+            for (java.util.concurrent.Future<?> f : futures) {
+                f.get();
+            }
+            pool.shutdown();
+
+            try (TestClient client = new TestClient(port)) {
+                assertEquals(RespValue.bulkString(Integer.toString(threads * incrementsPerThread)),
+                        client.send("GET", "shared"));
             }
         }
     }

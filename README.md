@@ -90,8 +90,8 @@ redis-cli -p 6379 INFO replication
 
 ## Screenshots
 
-### Live Master / Replica Demo
-![Redis in Java live master and replica demo](docs/images/live-demo.png)
+### Live Master / Replica Demo (Windows Terminal Split Panes)
+![Redis in Java live master and replica demo](docs/images/live-demo-win.png)
 
-### Unit & Integration Tests (`mvn test`)
-![Redis in Java Maven test results](docs/images/test-results.png)
+### Unit & Integration Tests (`mvn clean test`)
+![Redis in Java Maven test results](docs/images/test-results-win.png)
