@@ -18,17 +18,22 @@ import java.io.BufferedInputStream;
 import java.io.BufferedOutputStream;
 import java.io.IOException;
 import java.net.Socket;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 
 /**
- * Reproducible in-process TCP benchmark measuring real throughput (ops/sec) and P50/P95/P99 latency.
- * Run with: mvn -q test-compile exec:java -Dexec.mainClass=... OR java -cp target/classes;target/test-classes com.adarsh.redis.benchmark.RedisBenchmark
+ * Multi-client TCP benchmark measuring throughput (ops/sec) and P50/P95/P99 latency.
  */
 public final class RedisBenchmark {
 
     public static void main(String[] args) throws Exception {
-        int iterations = args.length > 0 ? Integer.parseInt(args[0]) : 5000;
-        ServerConfig cfg = ServerConfig.builder().port(0).build();
+        ServerConfig cfg = ServerConfig.builder().port(0).maxClients(500).workerThreads(200).build();
         ServerMetrics metrics = new ServerMetrics();
         ClientRegistry registry = new ClientRegistry();
         AclManager acl = new AclManager(null);
@@ -47,19 +52,28 @@ public final class RedisBenchmark {
         while (server.getBoundPort() <= 0) Thread.sleep(10);
 
         int port = server.getBoundPort();
-        try (Socket sock = new Socket("127.0.0.1", port)) {
-            sock.setTcpNoDelay(true);
-            BufferedOutputStream out = new BufferedOutputStream(sock.getOutputStream());
-            RespParser parser = new RespParser(new BufferedInputStream(sock.getInputStream()));
-
-            System.out.println("Redis-in-Java Benchmark (1 client, " + iterations + " ops per command, Java " + System.getProperty("java.version") + ")");
-            bench(out, parser, "SET", iterations, i -> new String[]{"SET", "k:" + (i % 1000), "val-" + i});
-            bench(out, parser, "GET", iterations, i -> new String[]{"GET", "k:" + (i % 1000)});
-            bench(out, parser, "INCR", iterations, i -> new String[]{"INCR", "cnt:" + (i % 100)});
-            bench(out, parser, "LPUSH", iterations, i -> new String[]{"LPUSH", "list:" + (i % 10), "v" + i});
-            bench(out, parser, "HSET", iterations, i -> new String[]{"HSET", "h:" + (i % 100), "f" + (i % 10), "v" + i});
-            bench(out, parser, "SADD", iterations, i -> new String[]{"SADD", "s:" + (i % 100), "m" + i});
-            bench(out, parser, "ZADD", iterations, i -> new String[]{"ZADD", "z:" + (i % 100), Integer.toString(i), "m" + i});
+        String bigVal = "X".repeat(4096);
+        try {
+            System.out.println("Redis-in-Java Multi-Client Benchmark (Java " + System.getProperty("java.version") + ")");
+            runScenario(port, "Mixed 1c", 1, 2000, (c, i) -> (i % 2 == 0)
+                    ? new String[]{"SET", "mk:" + (i % 500), "val-" + i}
+                    : new String[]{"GET", "mk:" + (i % 500)});
+            runScenario(port, "Mixed 10c", 10, 500, (c, i) -> (i % 2 == 0)
+                    ? new String[]{"SET", "mk:" + ((c * 100 + i) % 500), "val-" + i}
+                    : new String[]{"GET", "mk:" + ((c * 100 + i) % 500)});
+            runScenario(port, "Mixed 50c", 50, 200, (c, i) -> (i % 2 == 0)
+                    ? new String[]{"SET", "mk:" + ((c * 100 + i) % 500), "val-" + i}
+                    : new String[]{"GET", "mk:" + ((c * 100 + i) % 500)});
+            runScenario(port, "Mixed 100c", 100, 100, (c, i) -> (i % 2 == 0)
+                    ? new String[]{"SET", "mk:" + ((c * 100 + i) % 500), "val-" + i}
+                    : new String[]{"GET", "mk:" + ((c * 100 + i) % 500)});
+            runScenario(port, "Large4KB 10c", 10, 200, (c, i) ->
+                    new String[]{"SET", "big:" + (i % 50), bigVal});
+            runScenario(port, "Collections 10c", 10, 300, (c, i) -> switch (i % 3) {
+                case 0 -> new String[]{"HSET", "h:" + (i % 50), "f" + (i % 10), "v" + i};
+                case 1 -> new String[]{"SADD", "s:" + (i % 50), "m" + i};
+                default -> new String[]{"ZADD", "z:" + (i % 50), Integer.toString(i), "m" + i};
+            });
         } finally {
             server.close();
             aof.close();
@@ -67,26 +81,60 @@ public final class RedisBenchmark {
     }
 
     @FunctionalInterface
-    private interface CmdGen { String[] build(int i); }
+    private interface CmdGen { String[] build(int clientId, int i); }
 
-    private static void bench(BufferedOutputStream out, RespParser parser, String name, int n, CmdGen gen) throws IOException {
-        long[] latenciesMicros = new long[n];
-        long startAll = System.nanoTime();
-        for (int i = 0; i < n; i++) {
-            byte[] wire = RespSerializer.serializeCommand(gen.build(i));
-            long s = System.nanoTime();
-            out.write(wire);
-            out.flush();
-            parser.readValue();
-            latenciesMicros[i] = (System.nanoTime() - s) / 1000L;
+    private static void runScenario(int port, String label, int clients, int opsPerClient, CmdGen gen) throws Exception {
+        ExecutorService pool = Executors.newFixedThreadPool(clients);
+        CountDownLatch ready = new CountDownLatch(clients);
+        CountDownLatch go = new CountDownLatch(1);
+        List<long[]> allLatencies = new CopyOnWriteArrayList<>();
+        List<Future<?>> futures = new ArrayList<>();
+
+        for (int c = 0; c < clients; c++) {
+            final int cid = c;
+            futures.add(pool.submit(() -> {
+                try (Socket sock = new Socket("127.0.0.1", port)) {
+                    sock.setTcpNoDelay(true);
+                    BufferedOutputStream out = new BufferedOutputStream(sock.getOutputStream());
+                    RespParser parser = new RespParser(new BufferedInputStream(sock.getInputStream()));
+                    long[] lat = new long[opsPerClient];
+                    ready.countDown();
+                    go.await();
+                    for (int i = 0; i < opsPerClient; i++) {
+                        byte[] wire = RespSerializer.serializeCommand(gen.build(cid, i));
+                        long s = System.nanoTime();
+                        out.write(wire);
+                        out.flush();
+                        parser.readValue();
+                        lat[i] = (System.nanoTime() - s) / 1000L;
+                    }
+                    allLatencies.add(lat);
+                } catch (Exception e) {
+                    throw new RuntimeException(e);
+                }
+            }));
         }
-        double totalSec = (System.nanoTime() - startAll) / 1e9;
-        Arrays.sort(latenciesMicros);
-        double ops = n / totalSec;
-        System.out.printf("%-6s : %9.0f ops/s | p50=%4d us | p95=%4d us | p99=%4d us%n",
-                name, ops,
-                latenciesMicros[n / 2],
-                latenciesMicros[(int) (n * 0.95)],
-                latenciesMicros[(int) (n * 0.99)]);
+
+        ready.await();
+        long startAll = System.nanoTime();
+        go.countDown();
+        for (Future<?> f : futures) f.get();
+        double elapsedSec = (System.nanoTime() - startAll) / 1e9;
+        pool.shutdown();
+
+        int totalOps = clients * opsPerClient;
+        long[] merged = new long[totalOps];
+        int idx = 0;
+        for (long[] arr : allLatencies) {
+            System.arraycopy(arr, 0, merged, idx, arr.length);
+            idx += arr.length;
+        }
+        Arrays.sort(merged);
+        System.out.printf("%-16s | %9.0f ops/s | p50=%5d us | p95=%5d us | p99=%5d us | total=%d%n",
+                label, totalOps / elapsedSec,
+                merged[totalOps / 2],
+                merged[(int) (totalOps * 0.95)],
+                merged[(int) (totalOps * 0.99)],
+                totalOps);
     }
 }

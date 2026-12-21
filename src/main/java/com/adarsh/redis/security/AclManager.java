@@ -2,10 +2,13 @@ package com.adarsh.redis.security;
 
 import com.adarsh.redis.util.ServerLogger;
 
+import javax.crypto.SecretKeyFactory;
+import javax.crypto.spec.PBEKeySpec;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.security.SecureRandom;
+import java.security.spec.InvalidKeySpecException;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.Collections;
@@ -51,23 +54,35 @@ public class AclManager {
     }
 
     public boolean authenticate(String username, String password, String remoteAddress) {
-        if (isRateLimited(remoteAddress)) {
-            LOG.warn("AUTH rate-limited for remote=" + remoteAddress + " user=" + username);
+        String rateKey = extractIp(remoteAddress);
+        if (isRateLimited(rateKey)) {
+            LOG.warn("AUTH rate-limited for remote=" + rateKey + " user=" + username);
             return false;
         }
         AclUser user = users.get(username);
         if (user == null || !user.enabled) {
-            recordFailure(remoteAddress, username);
+            recordFailure(rateKey, username);
             return false;
         }
         boolean ok = user.verifyPassword(password);
         if (!ok) {
-            recordFailure(remoteAddress, username);
+            recordFailure(rateKey, username);
         } else {
-            failureBuckets.remove(remoteAddress);
-            LOG.info("AUTH succeeded user=" + username + " remote=" + remoteAddress);
+            failureBuckets.remove(rateKey);
+            LOG.info("AUTH succeeded user=" + username + " remote=" + rateKey);
         }
         return ok;
+    }
+
+    private static String extractIp(String remoteAddress) {
+        if (remoteAddress == null || remoteAddress.isBlank()) return "unknown";
+        String s = remoteAddress.trim();
+        if (s.startsWith("[")) {
+            int close = s.indexOf(']');
+            return close > 1 ? s.substring(1, close) : s;
+        }
+        int lastColon = s.lastIndexOf(':');
+        return lastColon > 0 ? s.substring(0, lastColon) : s;
     }
 
     public boolean isCommandAllowed(String username, String commandName, Set<String> categories) {
@@ -196,14 +211,18 @@ public class AclManager {
         return s;
     }
 
+    private static final int PBKDF2_ITERATIONS = 100_000;
+    private static final int PBKDF2_KEY_BITS = 256;
+
     private static String hashPassword(String password, byte[] salt) {
         try {
-            MessageDigest md = MessageDigest.getInstance("SHA-256");
-            md.update(salt);
-            byte[] digest = md.digest(password.getBytes(StandardCharsets.UTF_8));
+            PBEKeySpec spec = new PBEKeySpec(password.toCharArray(), salt, PBKDF2_ITERATIONS, PBKDF2_KEY_BITS);
+            SecretKeyFactory factory = SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256");
+            byte[] digest = factory.generateSecret(spec).getEncoded();
+            spec.clearPassword();
             return Base64.getEncoder().encodeToString(digest);
-        } catch (NoSuchAlgorithmException e) {
-            throw new IllegalStateException("SHA-256 not available", e);
+        } catch (NoSuchAlgorithmException | InvalidKeySpecException e) {
+            throw new IllegalStateException("PBKDF2WithHmacSHA256 not available", e);
         }
     }
 
@@ -252,7 +271,7 @@ public class AclManager {
         String describe() {
             StringBuilder sb = new StringBuilder("user ").append(username);
             sb.append(enabled ? " on" : " off");
-            sb.append(noPass ? " nopass" : (passwordHash != null ? " #<sha256>" : ""));
+            sb.append(noPass ? " nopass" : (passwordHash != null ? " #<pbkdf2-sha256>" : ""));
             for (String c : allowedCategories) {
                 sb.append(" +@").append(c);
             }

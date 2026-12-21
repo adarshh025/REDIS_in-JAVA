@@ -89,6 +89,20 @@ public class InMemoryStore implements AutoCloseable {
     }
 
     public void enforceMemoryPolicy() {
+        enforceMemoryPolicy(null);
+    }
+
+    private void checkNoEvictionLimit(long additionalBytes) {
+        if (config == null) return;
+        long limit = config.getMaxMemoryBytes();
+        if (limit <= 0 || config.getEvictionPolicy() != EvictionPolicy.NOEVICTION) return;
+        evictExpiredKeys();
+        if (getUsedMemoryBytes() + additionalBytes > limit) {
+            throw new RedisException.OutOfMemoryException();
+        }
+    }
+
+    private void enforceMemoryPolicy(String protectedKey) {
         if (config == null) return;
         long limit = config.getMaxMemoryBytes();
         if (limit <= 0) return;
@@ -98,13 +112,13 @@ public class InMemoryStore implements AutoCloseable {
             if (policy == EvictionPolicy.NOEVICTION) {
                 throw new RedisException.OutOfMemoryException();
             }
-            if (!evictOne(policy)) {
+            if (!evictOne(policy, protectedKey)) {
                 throw new RedisException.OutOfMemoryException();
             }
         }
     }
 
-    private boolean evictOne(EvictionPolicy policy) {
+    private boolean evictOne(EvictionPolicy policy, String protectedKey) {
         boolean volatileOnly = policy == EvictionPolicy.VOLATILE_LRU
                 || policy == EvictionPolicy.VOLATILE_LFU
                 || policy == EvictionPolicy.VOLATILE_RANDOM
@@ -115,14 +129,22 @@ public class InMemoryStore implements AutoCloseable {
         long now = System.currentTimeMillis();
 
         List<Map.Entry<String, StoredEntry>> candidates = new ArrayList<>();
+        List<Map.Entry<String, StoredEntry>> fallback = new ArrayList<>();
         for (Map.Entry<String, StoredEntry> e : data.entrySet()) {
             if (e.getValue().isExpired(now)) {
                 removeEntry(e.getKey(), e.getValue());
                 continue;
             }
             if (!volatileOnly || e.getValue().hasExpiry()) {
-                candidates.add(e);
+                if (protectedKey != null && protectedKey.equals(e.getKey())) {
+                    fallback.add(e);
+                } else {
+                    candidates.add(e);
+                }
             }
+        }
+        if (candidates.isEmpty()) {
+            candidates = fallback;
         }
         if (candidates.isEmpty()) {
             return false;
@@ -214,8 +236,13 @@ public class InMemoryStore implements AutoCloseable {
     public void set(String key, String value, long ttlMillis) {
         long expiresAt = ttlMillis > 0 ? System.currentTimeMillis() + ttlMillis : StoredEntry.NO_EXPIRY;
         synchronized (mutationLock) {
-            putEntry(key, new StoredEntry(DataType.STRING, value, expiresAt));
-            enforceMemoryPolicy();
+            StoredEntry newEntry = new StoredEntry(DataType.STRING, value, expiresAt);
+            long newBytes = MemoryEstimator.estimateKey(key, newEntry);
+            StoredEntry prev = getActiveEntry(key, false);
+            long delta = newBytes - (prev == null ? 0L : prev.getEstimatedBytes());
+            checkNoEvictionLimit(delta);
+            putEntry(key, newEntry);
+            enforceMemoryPolicy(key);
             bumpVersion(key);
         }
     }
@@ -238,8 +265,12 @@ public class InMemoryStore implements AutoCloseable {
                 return new SetResult(false, oldVal);
             }
             long finalExpiry = keepTtl && existing != null ? existing.getExpiresAtMillis() : expiresAtMillis;
-            putEntry(key, new StoredEntry(DataType.STRING, value, finalExpiry));
-            enforceMemoryPolicy();
+            StoredEntry newEntry = new StoredEntry(DataType.STRING, value, finalExpiry);
+            long newBytes = MemoryEstimator.estimateKey(key, newEntry);
+            long delta = newBytes - (existing == null ? 0L : existing.getEstimatedBytes());
+            checkNoEvictionLimit(delta);
+            putEntry(key, newEntry);
+            enforceMemoryPolicy(key);
             bumpVersion(key);
             return new SetResult(true, oldVal);
         }
@@ -275,13 +306,23 @@ public class InMemoryStore implements AutoCloseable {
 
     public void mset(List<String> keysAndValues) {
         synchronized (mutationLock) {
+            long totalDelta = 0L;
+            for (int i = 0; i < keysAndValues.size(); i += 2) {
+                String k = keysAndValues.get(i);
+                String v = keysAndValues.get(i + 1);
+                StoredEntry temp = new StoredEntry(DataType.STRING, v, StoredEntry.NO_EXPIRY);
+                long newBytes = MemoryEstimator.estimateKey(k, temp);
+                StoredEntry prev = getActiveEntry(k, false);
+                totalDelta += newBytes - (prev == null ? 0L : prev.getEstimatedBytes());
+            }
+            checkNoEvictionLimit(totalDelta);
             for (int i = 0; i < keysAndValues.size(); i += 2) {
                 String k = keysAndValues.get(i);
                 String v = keysAndValues.get(i + 1);
                 putEntry(k, new StoredEntry(DataType.STRING, v, StoredEntry.NO_EXPIRY));
                 bumpVersion(k);
             }
-            enforceMemoryPolicy();
+            enforceMemoryPolicy(null);
         }
     }
 
@@ -322,8 +363,11 @@ public class InMemoryStore implements AutoCloseable {
                 next = existing.getValue() + suffix;
                 exp = existing.getExpiresAtMillis();
             }
-            putEntry(key, new StoredEntry(DataType.STRING, next, exp));
-            enforceMemoryPolicy();
+            StoredEntry newEntry = new StoredEntry(DataType.STRING, next, exp);
+            long delta = MemoryEstimator.estimateKey(key, newEntry) - (existing == null ? 0L : existing.getEstimatedBytes());
+            checkNoEvictionLimit(delta);
+            putEntry(key, newEntry);
+            enforceMemoryPolicy(key);
             bumpVersion(key);
             return next.length();
         }

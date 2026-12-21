@@ -42,6 +42,9 @@ public final class SortedSet {
         if (Double.isNaN(score)) {
             throw new IllegalArgumentException("ERR resulting score is not a number (NaN)");
         }
+        if (score == 0.0) {
+            score = 0.0; // normalize -0.0 to +0.0
+        }
         Double existing = scores.get(member);
         if (existing != null) {
             if (Double.compare(existing, score) == 0) {

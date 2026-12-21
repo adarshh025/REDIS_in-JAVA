@@ -159,9 +159,12 @@ public class AofEngine implements AutoCloseable {
             return false;
         }
         Map<String, StoredEntry> snapshot;
-        synchronized (writeLock) {
-            rewriteDeltaBuffer.clear();
-            snapshot = store.createDeepSnapshotCopy();
+        // Lock order MUST always be store.mutationLock -> aof.writeLock to match CommandDispatcher
+        synchronized (store.getMutationLock()) {
+            synchronized (writeLock) {
+                rewriteDeltaBuffer.clear();
+                snapshot = store.createDeepSnapshotCopy();
+            }
         }
         Thread t = new Thread(() -> performRewrite(snapshot), "redis-aof-rewrite");
         t.setDaemon(true);
@@ -172,10 +175,12 @@ public class AofEngine implements AutoCloseable {
     public void rewriteSync(InMemoryStore store) throws IOException {
         if (!enabled) return;
         Map<String, StoredEntry> snapshot;
-        synchronized (writeLock) {
-            rewriteInProgress.set(true);
-            rewriteDeltaBuffer.clear();
-            snapshot = store.createDeepSnapshotCopy();
+        synchronized (store.getMutationLock()) {
+            synchronized (writeLock) {
+                rewriteInProgress.set(true);
+                rewriteDeltaBuffer.clear();
+                snapshot = store.createDeepSnapshotCopy();
+            }
         }
         performRewriteInternal(snapshot);
     }

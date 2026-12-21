@@ -169,8 +169,20 @@ public class CommandDispatcher {
                     session.sendAsync(RespValue.error("ERR unknown command '" + cmd.toLowerCase(Locale.ROOT) + "'"));
                     return;
                 }
+                if ("SUBSCRIBE".equals(cmd) || "UNSUBSCRIBE".equals(cmd)) {
+                    session.sendAsync(RespValue.error("ERR " + cmd + " inside MULTI is not allowed"));
+                    return;
+                }
                 session.queueCommand(args);
                 session.sendAsync(RespValue.QUEUED);
+                return;
+            }
+
+            // Blocking pops MUST NOT hold store.getMutationLock() while waiting!
+            if ("BLPOP".equals(cmd) || "BRPOP".equals(cmd)) {
+                boolean fromLeft = "BLPOP".equals(cmd);
+                RespValue popResp = handleBlockingPopUnlocked(args, fromLeft);
+                session.sendAsync(popResp);
                 return;
             }
 
@@ -207,13 +219,58 @@ public class CommandDispatcher {
             }
         } finally {
             long durationMicros = (System.nanoTime() - startNanos) / 1000L;
-            String summary = args.size() <= 4 ? String.join(" ", args)
-                    : String.join(" ", args.subList(0, 4)) + " ...";
-            if ("AUTH".equals(cmd)) {
-                summary = "AUTH <redacted>";
-            }
+            String summary = formatSlowLogSummary(cmd, args);
             metrics.onCommandExecuted(cmd, durationMicros, summary,
                     config.getSlowLogSlowerThanMicros(), config.getSlowLogMaxLen());
+        }
+    }
+
+    private static String formatSlowLogSummary(String cmd, List<String> args) {
+        if ("AUTH".equals(cmd)) {
+            return "AUTH <redacted>";
+        }
+        int limit = Math.min(args.size(), 6);
+        List<String> sanitized = new ArrayList<>(limit);
+        for (int i = 0; i < limit; i++) {
+            String tok = args.get(i);
+            if ("ACL".equals(cmd) && tok.startsWith(">")) {
+                sanitized.add("><redacted>");
+            } else {
+                sanitized.add(tok);
+            }
+        }
+        String joined = String.join(" ", sanitized);
+        return args.size() > limit ? joined + " ..." : joined;
+    }
+
+    private RespValue handleBlockingPopUnlocked(List<String> args, boolean fromLeft) {
+        if (args.size() != 3) {
+            return wrongArity(fromLeft ? "blpop" : "brpop");
+        }
+        try {
+            double timeout = Double.parseDouble(args.get(2));
+            InMemoryStore.ListPopResult result = fromLeft
+                    ? store.blpop(args.get(1), timeout)
+                    : store.brpop(args.get(1), timeout);
+            if (result == null) {
+                return RespValue.NULL_ARRAY;
+            }
+            // Persist & replicate the exact deterministic pop
+            List<String> detCmd = List.of(fromLeft ? "LPOP" : "RPOP", result.key());
+            synchronized (store.getMutationLock()) {
+                if (aofEngine.isEnabled()) {
+                    aofEngine.append(detCmd);
+                }
+                replicationManager.propagateWrite(detCmd);
+            }
+            return RespValue.array(RespValue.bulkString(result.key()), RespValue.bulkString(result.value()));
+        } catch (RedisException e) {
+            return RespValue.error(e.getMessage());
+        } catch (NumberFormatException e) {
+            return RespValue.error("ERR value is not a valid float");
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return RespValue.NULL_ARRAY;
         }
     }
 
@@ -260,6 +317,7 @@ public class CommandDispatcher {
                                            boolean logAof, boolean propagate) {
         String cmd = args.get(0).toUpperCase(Locale.ROOT);
         try {
+            boolean[] stateMutated = {false};
             RespValue response = switch (cmd) {
                 // Connection / Auth
                 case "PING" -> handlePing(session, args);
@@ -270,7 +328,7 @@ public class CommandDispatcher {
                 case "CLIENT" -> handleClient(session, args);
 
                 // Strings
-                case "SET" -> handleSet(args);
+                case "SET" -> handleSet(args, stateMutated);
                 case "SETNX" -> handleSetNx(args);
                 case "GET" -> handleGet(args);
                 case "MGET" -> handleMGet(args);
@@ -380,7 +438,7 @@ public class CommandDispatcher {
                 default -> RespValue.error("ERR unknown command '" + cmd.toLowerCase(Locale.ROOT) + "'");
             };
 
-            if (response.getType() != RespType.ERROR && !response.isNull()) {
+            if (response.getType() != RespType.ERROR && (stateMutated[0] || !response.isNull())) {
                 CommandMetadata.Meta meta = CommandMetadata.get(cmd);
                 if (meta != null && meta.write()) {
                     if (logAof && aofEngine.isEnabled()) {
@@ -458,7 +516,7 @@ public class CommandDispatcher {
 
     // ==================== Strings ====================
 
-    private RespValue handleSet(List<String> args) {
+    private RespValue handleSet(List<String> args, boolean[] stateMutated) {
         if (args.size() < 3) return wrongArity("set");
         String key = args.get(1);
         String value = args.get(2);
@@ -472,13 +530,21 @@ public class CommandDispatcher {
                     if (i + 1 >= args.size()) return RespValue.error("ERR syntax error");
                     long ttl = Long.parseLong(args.get(++i));
                     if (ttl <= 0) return RespValue.error("ERR invalid expire time in 'set' command");
-                    expiresAt = System.currentTimeMillis() + ttl;
+                    try {
+                        expiresAt = Math.addExact(System.currentTimeMillis(), ttl);
+                    } catch (ArithmeticException e) {
+                        return RespValue.error("ERR invalid expire time in 'set' command");
+                    }
                 }
                 case "EX" -> {
                     if (i + 1 >= args.size()) return RespValue.error("ERR syntax error");
                     long ttl = Long.parseLong(args.get(++i));
                     if (ttl <= 0) return RespValue.error("ERR invalid expire time in 'set' command");
-                    expiresAt = System.currentTimeMillis() + ttl * 1000L;
+                    try {
+                        expiresAt = Math.addExact(System.currentTimeMillis(), Math.multiplyExact(ttl, 1000L));
+                    } catch (ArithmeticException e) {
+                        return RespValue.error("ERR invalid expire time in 'set' command");
+                    }
                 }
                 case "PXAT" -> {
                     if (i + 1 >= args.size()) return RespValue.error("ERR syntax error");
@@ -486,7 +552,11 @@ public class CommandDispatcher {
                 }
                 case "EXAT" -> {
                     if (i + 1 >= args.size()) return RespValue.error("ERR syntax error");
-                    expiresAt = Long.parseLong(args.get(++i)) * 1000L;
+                    try {
+                        expiresAt = Math.multiplyExact(Long.parseLong(args.get(++i)), 1000L);
+                    } catch (ArithmeticException e) {
+                        return RespValue.error("ERR invalid expire time in 'set' command");
+                    }
                 }
                 case "KEEPTTL" -> keepTtl = true;
                 case "NX" -> nx = true;
@@ -497,6 +567,7 @@ public class CommandDispatcher {
         }
         if (nx && xx) return RespValue.error("ERR syntax error");
         InMemoryStore.SetResult res = store.setWithOptions(key, value, expiresAt, keepTtl, nx, xx, getOld);
+        stateMutated[0] = res.applied();
         if (getOld) return RespValue.bulkString(res.oldValue());
         return res.applied() ? RespValue.OK : RespValue.NULL_BULK;
     }
