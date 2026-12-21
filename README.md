@@ -85,9 +85,3 @@ redis-cli -p 6379 RPUSH tasks build test ship
 redis-cli -p 6379 LRANGE tasks 0 -1
 redis-cli -p 6379 INFO replication
 ```
-
----
-
-## Acknowledgments
-
-Architecture and feature roadmap inspired by the *Build Your Own Redis in Java* concept (Codecrafters / Reinventing D Wheel playlist). Implemented cleanly from scratch by Adarsh Aher.
