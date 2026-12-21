@@ -5,12 +5,18 @@ import java.util.Collection;
 import java.util.Map;
 
 /**
- * Estimates approximate logical memory usage per key (distinct from JVM heap usage).
+ * Computes approximate logical memory usage per key (distinct from JVM heap usage).
+ * Layout constants are shared with InMemoryStore so pre-mutation noeviction projections
+ * match post-mutation accounting to the exact byte.
  */
 public final class MemoryEstimator {
 
-    private static final long ENTRY_OVERHEAD = 64L;
-    private static final long ELEMENT_OVERHEAD = 32L;
+    static final long ENTRY_OVERHEAD = 64L;
+    static final long COLLECTION_BASE = 40L;
+    static final long HASH_BASE = 64L;
+    static final long ZSET_BASE = 96L;
+    static final long ELEMENT_OVERHEAD = 32L;
+    static final long ZSET_ELEMENT_OVERHEAD = 64L;
 
     private MemoryEstimator() {
     }
@@ -35,18 +41,16 @@ public final class MemoryEstimator {
         return s == null ? 0L : 24L + s.getBytes(StandardCharsets.UTF_8).length;
     }
 
-    @SuppressWarnings("unchecked")
     private static long estimateCollection(Collection<String> col) {
-        long bytes = 40L;
+        long bytes = COLLECTION_BASE;
         for (String s : col) {
             bytes += ELEMENT_OVERHEAD + stringBytes(s);
         }
         return bytes;
     }
 
-    @SuppressWarnings("unchecked")
     private static long estimateMap(Map<String, String> map) {
-        long bytes = 64L;
+        long bytes = HASH_BASE;
         for (Map.Entry<String, String> e : map.entrySet()) {
             bytes += ELEMENT_OVERHEAD + stringBytes(e.getKey()) + stringBytes(e.getValue());
         }
@@ -54,9 +58,9 @@ public final class MemoryEstimator {
     }
 
     private static long estimateZSet(SortedSet zset) {
-        long bytes = 96L;
+        long bytes = ZSET_BASE;
         for (SortedSet.Entry e : zset.allEntries()) {
-            bytes += 64L + stringBytes(e.member());
+            bytes += ZSET_ELEMENT_OVERHEAD + stringBytes(e.member());
         }
         return bytes;
     }

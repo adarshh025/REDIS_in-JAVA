@@ -13,13 +13,8 @@ import java.io.BufferedInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.EOFException;
 import java.io.IOException;
-import java.nio.ByteBuffer;
-import java.nio.channels.FileChannel;
-import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.StandardCopyOption;
-import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.Deque;
 import java.util.List;
@@ -34,7 +29,14 @@ import java.util.function.Consumer;
 
 /**
  * Append-Only File (AOF) persistence engine logging mutating commands in RESP2 wire format.
- * Supports {@code always}, {@code everysec}, and {@code no} fsync policies plus safe compaction (rewrite).
+ *
+ * <p>Guarantees:
+ * <ul>
+ *   <li>Uses {@link AofStorage} abstraction for clean fault injection and truncate-on-partial-write.</li>
+ *   <li>Enters explicit write-disabled (degraded) mode on unrecoverable append or fsync failure so
+ *       subsequent writes cannot silently diverge from disk.</li>
+ *   <li>Strict lock order: callers acquire {@code store.getMutationLock()} before {@code writeLock}.</li>
+ * </ul>
  */
 public class AofEngine implements AutoCloseable {
 
@@ -42,35 +44,40 @@ public class AofEngine implements AutoCloseable {
 
     private final Path aofPath;
     private final ServerConfig config;
+    private final AofStorage storage;
     private final Object writeLock = new Object();
     private final AtomicBoolean dirty = new AtomicBoolean(false);
     private final AtomicBoolean rewriteInProgress = new AtomicBoolean(false);
+    private final AtomicBoolean writeDisabled = new AtomicBoolean(false);
     private final AtomicLong aofCurrentSize = new AtomicLong(0);
     private final List<byte[]> rewriteDeltaBuffer = new ArrayList<>();
     private volatile String lastWriteStatus = "ok";
     private volatile String lastRewriteStatus = "ok";
+    private volatile String lastError = "";
 
-    private FileChannel channel;
     private ScheduledExecutorService fsyncScheduler;
     private volatile boolean enabled;
 
     public AofEngine(ServerConfig config) {
+        this(config, new FileChannelAofStorage());
+    }
+
+    public AofEngine(ServerConfig config, AofStorage storage) {
         this.config = config;
         this.aofPath = config.getAofPath();
         this.enabled = config.isAofEnabled();
+        this.storage = storage;
     }
 
     public void open() throws IOException {
         if (!enabled) return;
-        Path parent = aofPath.toAbsolutePath().getParent();
-        if (parent != null) {
-            Files.createDirectories(parent);
+        synchronized (writeLock) {
+            storage.open(aofPath);
+            aofCurrentSize.set(storage.size());
+            writeDisabled.set(false);
+            lastWriteStatus = "ok";
+            lastError = "";
         }
-        this.channel = FileChannel.open(aofPath,
-                StandardOpenOption.CREATE,
-                StandardOpenOption.WRITE,
-                StandardOpenOption.APPEND);
-        this.aofCurrentSize.set(channel.size());
 
         this.fsyncScheduler = Executors.newSingleThreadScheduledExecutor(r -> {
             Thread t = new Thread(r, "redis-aof-fsync");
@@ -83,35 +90,79 @@ public class AofEngine implements AutoCloseable {
 
     public boolean isEnabled() { return enabled; }
     public boolean isRewriteInProgress() { return rewriteInProgress.get(); }
+    public boolean isWriteDisabled() { return writeDisabled.get(); }
     public long getCurrentSizeBytes() { return aofCurrentSize.get(); }
     public String getLastWriteStatus() { return lastWriteStatus; }
     public String getLastRewriteStatus() { return lastRewriteStatus; }
+    public String getLastError() { return lastError; }
 
     public void append(List<String> commandArgs) {
-        if (!enabled || channel == null) return;
-        byte[] encoded = RespSerializer.serializeCommand(commandArgs);
+        appendBatch(List.of(commandArgs));
+    }
+
+    /**
+     * Appends one or more commands as a single contiguous byte buffer.
+     * Throws {@link AofPersistenceException} if persistence fails and transitions AOF into
+     * write-disabled degraded mode.
+     */
+    public void appendBatch(List<List<String>> commands) {
+        if (!enabled || commands.isEmpty()) return;
+        if (writeDisabled.get()) {
+            throw new AofPersistenceException(
+                    "MISCONF AOF writes are disabled due to prior persistence error: " + lastError);
+        }
+
+        ByteArrayOutputStream baos = new ByteArrayOutputStream();
+        try {
+            for (List<String> cmd : commands) {
+                baos.write(RespSerializer.serializeCommand(cmd));
+            }
+        } catch (IOException e) {
+            throw new AofPersistenceException("ERR failed to encode AOF batch: " + e.getMessage(), e);
+        }
+        byte[] encoded = baos.toByteArray();
+
         synchronized (writeLock) {
+            if (writeDisabled.get()) {
+                throw new AofPersistenceException(
+                        "MISCONF AOF writes are disabled due to prior persistence error: " + lastError);
+            }
+            if (!storage.isOpen()) {
+                markDegraded("AOF storage is closed");
+                throw new AofPersistenceException("MISCONF AOF storage is closed");
+            }
             try {
-                ByteBuffer buf = ByteBuffer.wrap(encoded);
-                while (buf.hasRemaining()) {
-                    channel.write(buf);
+                storage.writeFully(encoded);
+                dirty.set(true);
+                if (config.getAofFsyncPolicy() == AofFsyncPolicy.ALWAYS) {
+                    storage.flush(true);
+                    dirty.set(false);
                 }
                 aofCurrentSize.addAndGet(encoded.length);
-                dirty.set(true);
                 if (rewriteInProgress.get()) {
                     rewriteDeltaBuffer.add(encoded);
                 }
-                if (config.getAofFsyncPolicy() == AofFsyncPolicy.ALWAYS) {
-                    channel.force(true);
-                    dirty.set(false);
-                }
                 lastWriteStatus = "ok";
             } catch (IOException e) {
-                lastWriteStatus = "err";
-                LOG.error("Failed to append to AOF", e);
-                throw new IllegalStateException("ERR AOF write failed: " + e.getMessage(), e);
+                String msg = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
+                markDegraded(msg);
+                LOG.error("AOF append/fsync failed; entering write-disabled degraded mode", e);
+                throw new AofPersistenceException("MISCONF AOF persistence failed: " + msg, e);
             }
         }
+    }
+
+    /**
+     * Triggers an immediate fsync check (useful for testing {@code everysec} failure handling deterministically).
+     */
+    public void runFsyncNow() {
+        periodicFsync();
+    }
+
+    private void markDegraded(String reason) {
+        this.lastWriteStatus = "err";
+        this.lastError = reason == null ? "unknown error" : reason;
+        this.writeDisabled.set(true);
     }
 
     /**
@@ -152,6 +203,7 @@ public class AofEngine implements AutoCloseable {
 
     /**
      * Compacts the AOF file from the current point-in-time store state without losing concurrent writes.
+     * Lock order MUST always be {@code store.getMutationLock() -> writeLock}.
      */
     public boolean rewriteInBackground(InMemoryStore store) {
         if (!enabled) return false;
@@ -159,14 +211,13 @@ public class AofEngine implements AutoCloseable {
             return false;
         }
         Map<String, StoredEntry> snapshot;
-        // Lock order MUST always be store.mutationLock -> aof.writeLock to match CommandDispatcher
         synchronized (store.getMutationLock()) {
             synchronized (writeLock) {
                 rewriteDeltaBuffer.clear();
                 snapshot = store.createDeepSnapshotCopy();
             }
         }
-        Thread t = new Thread(() -> performRewrite(snapshot), "redis-aof-rewrite");
+        Thread t = new Thread(() -> performRewrite(snapshot, store.currentTimeMillis()), "redis-aof-rewrite");
         t.setDaemon(true);
         t.start();
         return true;
@@ -174,23 +225,36 @@ public class AofEngine implements AutoCloseable {
 
     public void rewriteSync(InMemoryStore store) throws IOException {
         if (!enabled) return;
+        if (!rewriteInProgress.compareAndSet(false, true)) {
+            throw new IOException("ERR Background append only file rewriting already in progress");
+        }
         Map<String, StoredEntry> snapshot;
         synchronized (store.getMutationLock()) {
             synchronized (writeLock) {
-                rewriteInProgress.set(true);
                 rewriteDeltaBuffer.clear();
                 snapshot = store.createDeepSnapshotCopy();
             }
         }
-        performRewriteInternal(snapshot);
-    }
-
-    private void performRewrite(Map<String, StoredEntry> snapshot) {
         try {
-            performRewriteInternal(snapshot);
+            performRewriteInternal(snapshot, store.currentTimeMillis());
         } catch (IOException e) {
             lastRewriteStatus = "err";
-            LOG.error("AOF rewrite failed", e);
+            lastError = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
+            synchronized (writeLock) {
+                rewriteDeltaBuffer.clear();
+                rewriteInProgress.set(false);
+            }
+            throw e;
+        }
+    }
+
+    private void performRewrite(Map<String, StoredEntry> snapshot, long nowMillis) {
+        try {
+            performRewriteInternal(snapshot, nowMillis);
+        } catch (IOException e) {
+            lastRewriteStatus = "err";
+            lastError = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
+            LOG.error("AOF rewrite failed; live AOF preserved", e);
             synchronized (writeLock) {
                 rewriteDeltaBuffer.clear();
                 rewriteInProgress.set(false);
@@ -199,15 +263,13 @@ public class AofEngine implements AutoCloseable {
     }
 
     @SuppressWarnings("unchecked")
-    private void performRewriteInternal(Map<String, StoredEntry> snapshot) throws IOException {
-        Path tmp = aofPath.resolveSibling(aofPath.getFileName() + ".rewrite.tmp");
+    private void performRewriteInternal(Map<String, StoredEntry> snapshot, long nowMillis) throws IOException {
         ByteArrayOutputStream out = new ByteArrayOutputStream();
-        long now = System.currentTimeMillis();
 
         for (Map.Entry<String, StoredEntry> e : snapshot.entrySet()) {
             String key = e.getKey();
             StoredEntry entry = e.getValue();
-            if (entry.isExpired(now)) continue;
+            if (entry.isExpired(nowMillis)) continue;
 
             switch (entry.getType()) {
                 case STRING -> out.write(RespSerializer.serializeCommand("SET", key, (String) entry.getValue()));
@@ -269,21 +331,7 @@ public class AofEngine implements AutoCloseable {
                 out.write(delta);
             }
             byte[] finalBytes = out.toByteArray();
-            Files.write(tmp, finalBytes);
-
-            if (channel != null) {
-                channel.close();
-            }
-            try {
-                Files.move(tmp, aofPath, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
-            } catch (AtomicMoveNotSupportedException e) {
-                Files.move(tmp, aofPath, StandardCopyOption.REPLACE_EXISTING);
-            }
-            channel = FileChannel.open(aofPath,
-                    StandardOpenOption.CREATE,
-                    StandardOpenOption.WRITE,
-                    StandardOpenOption.APPEND);
-            channel.force(true);
+            storage.replaceAtomically(aofPath, finalBytes);
             aofCurrentSize.set(finalBytes.length);
             dirty.set(false);
             rewriteDeltaBuffer.clear();
@@ -295,15 +343,17 @@ public class AofEngine implements AutoCloseable {
 
     private void periodicFsync() {
         if (!enabled || config.getAofFsyncPolicy() != AofFsyncPolicy.EVERYSEC) return;
-        if (!dirty.get()) return;
+        if (!dirty.get() || writeDisabled.get()) return;
         synchronized (writeLock) {
-            if (channel != null && dirty.get()) {
+            if (storage.isOpen() && dirty.get() && !writeDisabled.get()) {
                 try {
-                    channel.force(false);
+                    storage.flush(false);
                     dirty.set(false);
+                    lastWriteStatus = "ok";
                 } catch (IOException e) {
-                    lastWriteStatus = "err";
-                    LOG.error("Periodic AOF fsync failed", e);
+                    String msg = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
+                    markDegraded("everysec fsync failed: " + msg);
+                    LOG.error("Periodic AOF fsync failed; entering write-disabled degraded mode", e);
                 }
             }
         }
@@ -315,20 +365,30 @@ public class AofEngine implements AutoCloseable {
             fsyncScheduler.shutdownNow();
         }
         synchronized (writeLock) {
-            if (channel != null) {
-                try {
-                    if (dirty.get() && config.getAofFsyncPolicy() != AofFsyncPolicy.NO) {
-                        channel.force(true);
+            try {
+                if (storage.isOpen()) {
+                    if (dirty.get() && !writeDisabled.get() && config.getAofFsyncPolicy() != AofFsyncPolicy.NO) {
+                        storage.flush(true);
                     }
-                    channel.close();
-                } catch (IOException e) {
-                    LOG.error("Error closing AOF channel", e);
+                    storage.close();
                 }
-                channel = null;
+            } catch (IOException e) {
+                markDegraded("close/fsync failed: " + e.getMessage());
+                LOG.error("Error closing AOF storage", e);
             }
         }
     }
 
     public record ReplayStats(long commandsReplayed, boolean hadTruncatedTail) {
+    }
+
+    public static class AofPersistenceException extends RuntimeException {
+        public AofPersistenceException(String message) {
+            super(message);
+        }
+
+        public AofPersistenceException(String message, Throwable cause) {
+            super(message, cause);
+        }
     }
 }

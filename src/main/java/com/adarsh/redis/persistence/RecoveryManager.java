@@ -36,9 +36,15 @@ public class RecoveryManager {
         }
 
         if (config.isAofEnabled() && Files.exists(config.getAofPath())) {
-            AofEngine.ReplayStats stats = aofEngine.replay(config.getAofPath(), replayExecutor);
-            aofCommands = stats.commandsReplayed();
-            aofTruncated = stats.hadTruncatedTail();
+            store.setReplayMode(true);
+            try {
+                AofEngine.ReplayStats stats = aofEngine.replay(config.getAofPath(), replayExecutor);
+                aofCommands = stats.commandsReplayed();
+                aofTruncated = stats.hadTruncatedTail();
+            } finally {
+                store.setReplayMode(false);
+                store.evictExpiredKeys();
+            }
         }
 
         if (snapshotKeys > 0 || aofCommands > 0) {

@@ -209,10 +209,36 @@ public class CommandDispatcher {
             if (meta != null && meta.write()) {
                 // Single-writer lock guarantees strict order across memory, AOF, and replication
                 synchronized (store.getMutationLock()) {
-                    response = executeSingleCommand(session, args, true, true);
+                    if (aofEngine.isEnabled() && aofEngine.isWriteDisabled()) {
+                        response = RespValue.error("MISCONF AOF writes are disabled due to prior persistence error: "
+                                + aofEngine.getLastError());
+                    } else {
+                        boolean needFullRollback = aofEngine.isEnabled()
+                                && ("FLUSHDB".equals(cmd)
+                                || (config.getMaxMemoryBytes() > 0 && config.getEvictionPolicy() != com.adarsh.redis.config.EvictionPolicy.NOEVICTION));
+                        Map<String, InMemoryStore.KeySnapshot> preAll = needFullRollback ? store.captureAllKeys() : null;
+                        Map<String, InMemoryStore.KeySnapshot> preKeys = (aofEngine.isEnabled() && !needFullRollback)
+                                ? capturePreImages(args) : null;
+
+                        ExecOutcome outcome = executeSingleCommandInternal(session, args);
+                        response = outcome.response();
+                        if (outcome.canonicalWrite() != null && response.getType() != RespType.ERROR) {
+                            if (aofEngine.isEnabled()) {
+                                try {
+                                    aofEngine.append(outcome.canonicalWrite());
+                                } catch (AofEngine.AofPersistenceException e) {
+                                    if (preAll != null) store.restoreAllKeys(preAll);
+                                    else if (preKeys != null) store.restoreKeys(preKeys);
+                                    session.sendAsync(RespValue.error(e.getMessage()));
+                                    return;
+                                }
+                            }
+                            replicationManager.propagateWrite(outcome.canonicalWrite());
+                        }
+                    }
                 }
             } else {
-                response = executeSingleCommand(session, args, false, false);
+                response = executeSingleCommandInternal(session, args).response();
             }
             if (response != null) {
                 session.sendAsync(response);
@@ -247,6 +273,10 @@ public class CommandDispatcher {
         if (args.size() != 3) {
             return wrongArity(fromLeft ? "blpop" : "brpop");
         }
+        if (aofEngine.isEnabled() && aofEngine.isWriteDisabled()) {
+            return RespValue.error("MISCONF AOF writes are disabled due to prior persistence error: "
+                    + aofEngine.getLastError());
+        }
         try {
             double timeout = Double.parseDouble(args.get(2));
             InMemoryStore.ListPopResult result = fromLeft
@@ -259,7 +289,14 @@ public class CommandDispatcher {
             List<String> detCmd = List.of(fromLeft ? "LPOP" : "RPOP", result.key());
             synchronized (store.getMutationLock()) {
                 if (aofEngine.isEnabled()) {
-                    aofEngine.append(detCmd);
+                    try {
+                        aofEngine.append(detCmd);
+                    } catch (AofEngine.AofPersistenceException e) {
+                        // Re-insert popped item at original end so memory stays consistent with AOF
+                        if (fromLeft) store.lpush(result.key(), List.of(result.value()));
+                        else store.rpush(result.key(), List.of(result.value()));
+                        return RespValue.error(e.getMessage());
+                    }
                 }
                 replicationManager.propagateWrite(detCmd);
             }
@@ -277,7 +314,7 @@ public class CommandDispatcher {
     public void executeReplicatedCommand(List<String> args) {
         if (args.isEmpty()) return;
         synchronized (store.getMutationLock()) {
-            executeSingleCommand(null, args, false, false);
+            executeSingleCommandInternal(null, args);
         }
     }
 
@@ -297,7 +334,25 @@ public class CommandDispatcher {
                     return;
                 }
             }
+            boolean hasWrites = queued.stream().anyMatch(q -> {
+                CommandMetadata.Meta m = CommandMetadata.get(q.get(0).toUpperCase(Locale.ROOT));
+                return m != null && m.write();
+            });
+            if (hasWrites && aofEngine.isEnabled() && aofEngine.isWriteDisabled()) {
+                session.sendAsync(RespValue.error(
+                        "MISCONF AOF writes are disabled due to prior persistence error: " + aofEngine.getLastError()));
+                return;
+            }
+
+            boolean needFullRollback = hasWrites && aofEngine.isEnabled()
+                    && (queued.stream().anyMatch(q -> "FLUSHDB".equalsIgnoreCase(q.get(0)))
+                    || (config.getMaxMemoryBytes() > 0 && config.getEvictionPolicy() != com.adarsh.redis.config.EvictionPolicy.NOEVICTION));
+            Map<String, InMemoryStore.KeySnapshot> preAll = needFullRollback ? store.captureAllKeys() : null;
+            Map<String, InMemoryStore.KeySnapshot> preKeys = (hasWrites && aofEngine.isEnabled() && !needFullRollback)
+                    ? capturePreImagesForBatch(queued) : null;
+
             List<RespValue> results = new ArrayList<>(queued.size());
+            List<List<String>> canonicalWrites = new ArrayList<>();
             for (List<String> cmdArgs : queued) {
                 String cmdName = cmdArgs.get(0).toUpperCase(Locale.ROOT);
                 CommandMetadata.Meta meta = CommandMetadata.get(cmdName);
@@ -306,18 +361,77 @@ public class CommandDispatcher {
                     results.add(RespValue.error(new RedisException.ReadOnlyReplicaException().getMessage()));
                     continue;
                 }
-                RespValue result = executeSingleCommand(session, cmdArgs, isWrite, isWrite);
-                results.add(result == null ? RespValue.NULL_BULK : result);
+                ExecOutcome outcome = executeSingleCommandInternal(session, cmdArgs);
+                results.add(outcome.response() == null ? RespValue.NULL_BULK : outcome.response());
+                if (isWrite && outcome.canonicalWrite() != null && outcome.response().getType() != RespType.ERROR) {
+                    canonicalWrites.add(outcome.canonicalWrite());
+                }
+            }
+
+            if (!canonicalWrites.isEmpty()) {
+                if (aofEngine.isEnabled()) {
+                    try {
+                        aofEngine.appendBatch(canonicalWrites);
+                    } catch (AofEngine.AofPersistenceException e) {
+                        if (preAll != null) store.restoreAllKeys(preAll);
+                        else if (preKeys != null) store.restoreKeys(preKeys);
+                        session.sendAsync(RespValue.error(e.getMessage()));
+                        return;
+                    }
+                }
+                for (List<String> cw : canonicalWrites) {
+                    replicationManager.propagateWrite(cw);
+                }
             }
             session.sendAsync(RespValue.array(results));
         }
     }
 
-    private RespValue executeSingleCommand(ClientSession session, List<String> args,
-                                           boolean logAof, boolean propagate) {
+    private Map<String, InMemoryStore.KeySnapshot> capturePreImages(List<String> args) {
+        Map<String, InMemoryStore.KeySnapshot> map = new LinkedHashMap<>();
+        capturePreImagesInto(args, map);
+        return map;
+    }
+
+    private Map<String, InMemoryStore.KeySnapshot> capturePreImagesForBatch(List<List<String>> batch) {
+        Map<String, InMemoryStore.KeySnapshot> map = new LinkedHashMap<>();
+        for (List<String> args : batch) {
+            capturePreImagesInto(args, map);
+        }
+        return map;
+    }
+
+    private void capturePreImagesInto(List<String> args, Map<String, InMemoryStore.KeySnapshot> map) {
+        if (args.size() < 2) return;
+        String cmd = args.get(0).toUpperCase(Locale.ROOT);
+        CommandMetadata.Meta meta = CommandMetadata.get(cmd);
+        if (meta == null || !meta.write()) return;
+        switch (cmd) {
+            case "MSET" -> {
+                for (int i = 1; i < args.size(); i += 2) {
+                    map.computeIfAbsent(args.get(i), store::captureKey);
+                }
+            }
+            case "DEL" -> {
+                for (int i = 1; i < args.size(); i++) {
+                    map.computeIfAbsent(args.get(i), store::captureKey);
+                }
+            }
+            case "RENAME", "RENAMENX" -> {
+                map.computeIfAbsent(args.get(1), store::captureKey);
+                if (args.size() >= 3) map.computeIfAbsent(args.get(2), store::captureKey);
+            }
+            default -> map.computeIfAbsent(args.get(1), store::captureKey);
+        }
+    }
+
+    private record ExecOutcome(RespValue response, List<String> canonicalWrite) {}
+
+    private ExecOutcome executeSingleCommandInternal(ClientSession session, List<String> args) {
         String cmd = args.get(0).toUpperCase(Locale.ROOT);
         try {
-            boolean[] stateMutated = {false};
+            @SuppressWarnings("unchecked")
+            List<String>[] canonicalHolder = new List[]{null};
             RespValue response = switch (cmd) {
                 // Connection / Auth
                 case "PING" -> handlePing(session, args);
@@ -328,14 +442,14 @@ public class CommandDispatcher {
                 case "CLIENT" -> handleClient(session, args);
 
                 // Strings
-                case "SET" -> handleSet(args, stateMutated);
+                case "SET" -> handleSet(args, canonicalHolder);
                 case "SETNX" -> handleSetNx(args);
                 case "GET" -> handleGet(args);
                 case "MGET" -> handleMGet(args);
                 case "MSET" -> handleMSet(args);
                 case "GETSET" -> handleGetSet(args);
                 case "GETDEL" -> handleGetDel(args);
-                case "GETEX" -> handleGetEx(args);
+                case "GETEX" -> handleGetEx(args, canonicalHolder);
                 case "APPEND" -> handleAppend(args);
                 case "STRLEN" -> handleStrLen(args);
                 case "GETRANGE" -> handleGetRange(args);
@@ -359,13 +473,13 @@ public class CommandDispatcher {
                 case "FLUSHDB" -> { store.flushDb(); yield RespValue.OK; }
                 case "TTL" -> handleTtl(args);
                 case "PTTL" -> handlePttl(args);
-                case "EXPIRE" -> handleExpire(args, 1000L);
-                case "PEXPIRE" -> handleExpire(args, 1L);
-                case "EXPIREAT" -> handleExpireAt(args, 1000L);
-                case "PEXPIREAT" -> handleExpireAt(args, 1L);
+                case "EXPIRE" -> handleExpire(args, 1000L, canonicalHolder);
+                case "PEXPIRE" -> handleExpire(args, 1L, canonicalHolder);
+                case "EXPIREAT" -> handleExpireAt(args, 1000L, canonicalHolder);
+                case "PEXPIREAT" -> handleExpireAt(args, 1L, canonicalHolder);
                 case "EXPIRETIME" -> handleExpireTime(args, false);
                 case "PEXPIRETIME" -> handleExpireTime(args, true);
-                case "PERSIST" -> handlePersist(args);
+                case "PERSIST" -> handlePersist(args, canonicalHolder);
 
                 // Lists
                 case "LPUSH" -> handleLPush(args);
@@ -438,28 +552,39 @@ public class CommandDispatcher {
                 default -> RespValue.error("ERR unknown command '" + cmd.toLowerCase(Locale.ROOT) + "'");
             };
 
-            if (response.getType() != RespType.ERROR && (stateMutated[0] || !response.isNull())) {
-                CommandMetadata.Meta meta = CommandMetadata.get(cmd);
-                if (meta != null && meta.write()) {
-                    if (logAof && aofEngine.isEnabled()) {
-                        aofEngine.append(args);
-                    }
-                    if (propagate) {
-                        replicationManager.propagateWrite(args);
-                    }
+            List<String> canonical = null;
+            CommandMetadata.Meta meta = CommandMetadata.get(cmd);
+            if (meta != null && meta.write() && response.getType() != RespType.ERROR) {
+                if (canonicalHolder[0] != null) {
+                    canonical = canonicalHolder[0];
+                } else if (shouldPersistDefault(cmd, response)) {
+                    canonical = args;
                 }
             }
-            return response;
+            return new ExecOutcome(response, canonical);
         } catch (RedisException e) {
-            return RespValue.error(e.getMessage());
+            return new ExecOutcome(RespValue.error(e.getMessage()), null);
         } catch (NumberFormatException e) {
-            return RespValue.error("ERR value is not an integer or out of range");
+            return new ExecOutcome(RespValue.error("ERR value is not an integer or out of range"), null);
         } catch (IllegalArgumentException e) {
             String msg = e.getMessage();
-            return RespValue.error(msg != null && msg.startsWith("ERR ") ? msg : "ERR " + msg);
+            return new ExecOutcome(RespValue.error(msg != null && msg.startsWith("ERR ") ? msg : "ERR " + msg), null);
         } catch (Exception e) {
-            return RespValue.error("ERR " + e.getMessage());
+            return new ExecOutcome(RespValue.error("ERR " + e.getMessage()), null);
         }
+    }
+
+    private static boolean shouldPersistDefault(String cmd, RespValue response) {
+        if ("SET".equals(cmd) || "EXPIRE".equals(cmd) || "PEXPIRE".equals(cmd)
+                || "EXPIREAT".equals(cmd) || "PEXPIREAT".equals(cmd)
+                || "GETEX".equals(cmd) || "PERSIST".equals(cmd)) {
+            return false; // handled strictly via canonicalHolder
+        }
+        if ("RENAMENX".equals(cmd) || "SETNX".equals(cmd) || "DEL".equals(cmd)
+                || "HDEL".equals(cmd) || "SREM".equals(cmd) || "ZREM".equals(cmd) || "LREM".equals(cmd)) {
+            return response.getType() == RespType.INTEGER && response.asInteger() > 0;
+        }
+        return !response.isNull();
     }
 
     // ==================== Connection / Auth ====================
@@ -516,12 +641,13 @@ public class CommandDispatcher {
 
     // ==================== Strings ====================
 
-    private RespValue handleSet(List<String> args, boolean[] stateMutated) {
+    private RespValue handleSet(List<String> args, List<String>[] canonicalHolder) {
         if (args.size() < 3) return wrongArity("set");
         String key = args.get(1);
         String value = args.get(2);
         long expiresAt = StoredEntry.NO_EXPIRY;
         boolean keepTtl = false, nx = false, xx = false, getOld = false;
+        long now = store.currentTimeMillis();
 
         for (int i = 3; i < args.size(); i++) {
             String opt = args.get(i).toUpperCase(Locale.ROOT);
@@ -531,7 +657,7 @@ public class CommandDispatcher {
                     long ttl = Long.parseLong(args.get(++i));
                     if (ttl <= 0) return RespValue.error("ERR invalid expire time in 'set' command");
                     try {
-                        expiresAt = Math.addExact(System.currentTimeMillis(), ttl);
+                        expiresAt = Math.addExact(now, ttl);
                     } catch (ArithmeticException e) {
                         return RespValue.error("ERR invalid expire time in 'set' command");
                     }
@@ -541,7 +667,7 @@ public class CommandDispatcher {
                     long ttl = Long.parseLong(args.get(++i));
                     if (ttl <= 0) return RespValue.error("ERR invalid expire time in 'set' command");
                     try {
-                        expiresAt = Math.addExact(System.currentTimeMillis(), Math.multiplyExact(ttl, 1000L));
+                        expiresAt = Math.addExact(now, Math.multiplyExact(ttl, 1000L));
                     } catch (ArithmeticException e) {
                         return RespValue.error("ERR invalid expire time in 'set' command");
                     }
@@ -567,7 +693,14 @@ public class CommandDispatcher {
         }
         if (nx && xx) return RespValue.error("ERR syntax error");
         InMemoryStore.SetResult res = store.setWithOptions(key, value, expiresAt, keepTtl, nx, xx, getOld);
-        stateMutated[0] = res.applied();
+        if (res.applied()) {
+            // Persist absolute PXAT timestamp (never relative EX/PX) so offline time elapses correctly
+            if (res.finalExpiresAtMillis() == StoredEntry.NO_EXPIRY) {
+                canonicalHolder[0] = List.of("SET", key, value);
+            } else {
+                canonicalHolder[0] = List.of("SET", key, value, "PXAT", Long.toString(res.finalExpiresAtMillis()));
+            }
+        }
         if (getOld) return RespValue.bulkString(res.oldValue());
         return res.applied() ? RespValue.OK : RespValue.NULL_BULK;
     }
@@ -606,36 +739,50 @@ public class CommandDispatcher {
         return RespValue.bulkString(store.getDel(args.get(1)));
     }
 
-    private RespValue handleGetEx(List<String> args) {
+    private RespValue handleGetEx(List<String> args, List<String>[] canonicalHolder) {
         if (args.size() < 2) return wrongArity("getex");
         String key = args.get(1);
         boolean update = false;
+        boolean persist = false;
         long exp = StoredEntry.NO_EXPIRY;
+        long now = store.currentTimeMillis();
         if (args.size() > 2) {
             String opt = args.get(2).toUpperCase(Locale.ROOT);
             update = true;
-            switch (opt) {
-                case "PERSIST" -> exp = StoredEntry.NO_EXPIRY;
-                case "EX" -> {
-                    if (args.size() != 4) return RespValue.error("ERR syntax error");
-                    exp = System.currentTimeMillis() + Long.parseLong(args.get(3)) * 1000L;
+            try {
+                switch (opt) {
+                    case "PERSIST" -> { persist = true; exp = StoredEntry.NO_EXPIRY; }
+                    case "EX" -> {
+                        if (args.size() != 4) return RespValue.error("ERR syntax error");
+                        long ttl = Long.parseLong(args.get(3));
+                        exp = ttl <= 0 ? now : Math.addExact(now, Math.multiplyExact(ttl, 1000L));
+                    }
+                    case "PX" -> {
+                        if (args.size() != 4) return RespValue.error("ERR syntax error");
+                        long ttl = Long.parseLong(args.get(3));
+                        exp = ttl <= 0 ? now : Math.addExact(now, ttl);
+                    }
+                    case "EXAT" -> {
+                        if (args.size() != 4) return RespValue.error("ERR syntax error");
+                        exp = Math.multiplyExact(Long.parseLong(args.get(3)), 1000L);
+                    }
+                    case "PXAT" -> {
+                        if (args.size() != 4) return RespValue.error("ERR syntax error");
+                        exp = Long.parseLong(args.get(3));
+                    }
+                    default -> { return RespValue.error("ERR syntax error"); }
                 }
-                case "PX" -> {
-                    if (args.size() != 4) return RespValue.error("ERR syntax error");
-                    exp = System.currentTimeMillis() + Long.parseLong(args.get(3));
-                }
-                case "EXAT" -> {
-                    if (args.size() != 4) return RespValue.error("ERR syntax error");
-                    exp = Long.parseLong(args.get(3)) * 1000L;
-                }
-                case "PXAT" -> {
-                    if (args.size() != 4) return RespValue.error("ERR syntax error");
-                    exp = Long.parseLong(args.get(3));
-                }
-                default -> { return RespValue.error("ERR syntax error"); }
+            } catch (ArithmeticException e) {
+                return RespValue.error("ERR invalid expire time in 'getex' command");
             }
         }
-        return RespValue.bulkString(store.getEx(key, update, exp));
+        String val = store.getEx(key, update, exp);
+        if (val != null && update) {
+            if (persist) canonicalHolder[0] = List.of("PERSIST", key);
+            else if (exp <= now) canonicalHolder[0] = List.of("DEL", key);
+            else canonicalHolder[0] = List.of("PEXPIREAT", key, Long.toString(exp));
+        }
+        return RespValue.bulkString(val);
     }
 
     private RespValue handleAppend(List<String> args) {
@@ -750,14 +897,46 @@ public class CommandDispatcher {
         return RespValue.integer(store.pttl(args.get(1)));
     }
 
-    private RespValue handleExpire(List<String> args, long multiplier) {
+    private RespValue handleExpire(List<String> args, long multiplier, List<String>[] canonicalHolder) {
         if (args.size() != 3) return wrongArity(args.get(0).toLowerCase(Locale.ROOT));
-        return RespValue.integer(store.expire(args.get(1), Long.parseLong(args.get(2)) * multiplier) ? 1 : 0);
+        long now = store.currentTimeMillis();
+        long raw = Long.parseLong(args.get(2));
+        long absExpiry;
+        try {
+            if (raw <= 0) {
+                absExpiry = now;
+            } else {
+                long ttlMillis = Math.multiplyExact(raw, multiplier);
+                absExpiry = Math.addExact(now, ttlMillis);
+            }
+        } catch (ArithmeticException e) {
+            return RespValue.error("ERR invalid expire time in '" + args.get(0).toLowerCase(Locale.ROOT) + "' command");
+        }
+        boolean updated = store.expireAt(args.get(1), absExpiry);
+        if (updated) {
+            canonicalHolder[0] = absExpiry <= now
+                    ? List.of("DEL", args.get(1))
+                    : List.of("PEXPIREAT", args.get(1), Long.toString(absExpiry));
+        }
+        return RespValue.integer(updated ? 1 : 0);
     }
 
-    private RespValue handleExpireAt(List<String> args, long multiplier) {
+    private RespValue handleExpireAt(List<String> args, long multiplier, List<String>[] canonicalHolder) {
         if (args.size() != 3) return wrongArity(args.get(0).toLowerCase(Locale.ROOT));
-        return RespValue.integer(store.expireAt(args.get(1), Long.parseLong(args.get(2)) * multiplier) ? 1 : 0);
+        long now = store.currentTimeMillis();
+        long absExpiry;
+        try {
+            absExpiry = Math.multiplyExact(Long.parseLong(args.get(2)), multiplier);
+        } catch (ArithmeticException e) {
+            return RespValue.error("ERR invalid expire time in '" + args.get(0).toLowerCase(Locale.ROOT) + "' command");
+        }
+        boolean updated = store.expireAt(args.get(1), absExpiry);
+        if (updated) {
+            canonicalHolder[0] = absExpiry <= now
+                    ? List.of("DEL", args.get(1))
+                    : List.of("PEXPIREAT", args.get(1), Long.toString(absExpiry));
+        }
+        return RespValue.integer(updated ? 1 : 0);
     }
 
     private RespValue handleExpireTime(List<String> args, boolean millis) {
@@ -765,9 +944,13 @@ public class CommandDispatcher {
         return RespValue.integer(millis ? store.pexpireTime(args.get(1)) : store.expireTime(args.get(1)));
     }
 
-    private RespValue handlePersist(List<String> args) {
+    private RespValue handlePersist(List<String> args, List<String>[] canonicalHolder) {
         if (args.size() != 2) return wrongArity("persist");
-        return RespValue.integer(store.persist(args.get(1)) ? 1 : 0);
+        boolean updated = store.persist(args.get(1));
+        if (updated) {
+            canonicalHolder[0] = List.of("PERSIST", args.get(1));
+        }
+        return RespValue.integer(updated ? 1 : 0);
     }
 
     // ==================== Lists ====================
@@ -1194,6 +1377,10 @@ public class CommandDispatcher {
             sb.append("aof_current_size:").append(aofEngine.getCurrentSizeBytes()).append("\r\n");
             sb.append("aof_last_write_status:").append(aofEngine.getLastWriteStatus()).append("\r\n");
             sb.append("aof_last_bgrewrite_status:").append(aofEngine.getLastRewriteStatus()).append("\r\n");
+            sb.append("aof_write_disabled:").append(aofEngine.isWriteDisabled() ? 1 : 0).append("\r\n");
+            if (!aofEngine.getLastError().isEmpty()) {
+                sb.append("aof_last_error:").append(aofEngine.getLastError()).append("\r\n");
+            }
         }
         if ("default".equals(section) || "all".equals(section) || "stats".equals(section)) {
             sb.append("# Stats\r\n");

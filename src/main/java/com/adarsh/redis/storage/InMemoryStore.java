@@ -5,12 +5,12 @@ import com.adarsh.redis.config.ServerConfig;
 import com.adarsh.redis.observability.ServerMetrics;
 import com.adarsh.redis.util.RedisException;
 
+import java.time.Clock;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.Deque;
-import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -30,8 +30,9 @@ import java.util.regex.Pattern;
 
 /**
  * Thread-safe in-memory Redis storage engine supporting STRING, LIST, HASH, SET, and ZSET
- * (HashMap + SkipList), TTL expiration, optimistic-lock versioning, logical memory tracking,
- * and configurable eviction policies.
+ * (HashMap + SkipList), injectable Clock for deterministic TTL handling, exact pre-mutation
+ * {@code noeviction} memory checks across all data types, and in-memory pre-image rollback
+ * for AOF failure consistency.
  */
 public class InMemoryStore implements AutoCloseable {
 
@@ -45,18 +46,25 @@ public class InMemoryStore implements AutoCloseable {
     private final AtomicLong peakMemoryBytes = new AtomicLong(0);
     private final ServerMetrics metrics;
     private final ServerConfig config;
+    private volatile Clock clock;
+    private volatile boolean replayMode = false;
 
     public InMemoryStore() {
-        this(true, null, null);
+        this(true, null, null, Clock.systemUTC());
     }
 
     public InMemoryStore(boolean enableActiveExpiry) {
-        this(enableActiveExpiry, null, null);
+        this(enableActiveExpiry, null, null, Clock.systemUTC());
     }
 
     public InMemoryStore(boolean enableActiveExpiry, ServerConfig config, ServerMetrics metrics) {
+        this(enableActiveExpiry, config, metrics, Clock.systemUTC());
+    }
+
+    public InMemoryStore(boolean enableActiveExpiry, ServerConfig config, ServerMetrics metrics, Clock clock) {
         this.config = config;
         this.metrics = metrics;
+        this.clock = clock == null ? Clock.systemUTC() : clock;
         if (enableActiveExpiry) {
             this.expiryScheduler = Executors.newSingleThreadScheduledExecutor(r -> {
                 Thread t = new Thread(r, "redis-active-expiry");
@@ -73,7 +81,109 @@ public class InMemoryStore implements AutoCloseable {
         return mutationLock;
     }
 
-    // ==================== Memory & Eviction ====================
+    public long currentTimeMillis() {
+        return clock.millis();
+    }
+
+    public void setClock(Clock clock) {
+        if (clock != null) {
+            this.clock = clock;
+        }
+    }
+
+    /**
+     * When true (during AOF recovery replay), lazy expiration is deferred until replay finishes
+     * so subsequent PEXPIREAT / PERSIST records in the AOF can extend or clear an earlier deadline.
+     */
+    public void setReplayMode(boolean replayMode) {
+        this.replayMode = replayMode;
+    }
+
+    // ==================== Pre-Image Capture & Rollback (D-03) ====================
+
+    public KeySnapshot captureKey(String key) {
+        synchronized (mutationLock) {
+            StoredEntry entry = data.get(key);
+            long version = getVersion(key);
+            if (entry == null) {
+                return new KeySnapshot(false, null, version);
+            }
+            return new KeySnapshot(true, cloneEntry(entry), version);
+        }
+    }
+
+    public Map<String, KeySnapshot> captureAllKeys() {
+        synchronized (mutationLock) {
+            Map<String, KeySnapshot> map = new LinkedHashMap<>();
+            for (Map.Entry<String, StoredEntry> e : data.entrySet()) {
+                map.put(e.getKey(), new KeySnapshot(true, cloneEntry(e.getValue()), getVersion(e.getKey())));
+            }
+            return map;
+        }
+    }
+
+    /**
+     * Restores exact pre-mutation entries and memory accounting for the given keys.
+     * Pure in-memory operation — cannot fail on I/O.
+     */
+    public void restoreKeys(Map<String, KeySnapshot> snapshots) {
+        synchronized (mutationLock) {
+            for (Map.Entry<String, KeySnapshot> e : snapshots.entrySet()) {
+                String key = e.getKey();
+                KeySnapshot snap = e.getValue();
+                if (!snap.existed()) {
+                    removeKey(key);
+                } else {
+                    putEntry(key, cloneEntry(snap.entry()));
+                }
+                if (snap.version() == 0L) {
+                    keyVersions.remove(key);
+                } else {
+                    keyVersions.computeIfAbsent(key, k -> new AtomicLong()).set(snap.version());
+                }
+            }
+        }
+    }
+
+    /**
+     * Replaces entire store contents from captured pre-images (used to roll back FLUSHDB on AOF failure).
+     */
+    public void restoreAllKeys(Map<String, KeySnapshot> allKeys) {
+        synchronized (mutationLock) {
+            data.clear();
+            usedMemoryBytes.set(0L);
+            for (Map.Entry<String, KeySnapshot> e : allKeys.entrySet()) {
+                KeySnapshot snap = e.getValue();
+                if (snap.existed()) {
+                    putEntry(e.getKey(), cloneEntry(snap.entry()));
+                }
+                if (snap.version() == 0L) {
+                    keyVersions.remove(e.getKey());
+                } else {
+                    keyVersions.computeIfAbsent(e.getKey(), k -> new AtomicLong()).set(snap.version());
+                }
+            }
+        }
+    }
+
+    private static StoredEntry cloneEntry(StoredEntry src) {
+        Object clonedVal = switch (src.getType()) {
+            case STRING -> src.getValue();
+            case LIST -> new ArrayDeque<>(asList(src));
+            case HASH -> new LinkedHashMap<>(asHash(src));
+            case SET -> new LinkedHashSet<>(asSet(src));
+            case ZSET -> {
+                SortedSet zs = new SortedSet();
+                for (SortedSet.Entry ze : asZSet(src).allEntries()) {
+                    zs.add(ze.member(), ze.score());
+                }
+                yield zs;
+            }
+        };
+        return new StoredEntry(src.getType(), clonedVal, src.getExpiresAtMillis(), src.getEstimatedBytes());
+    }
+
+    // ==================== Memory & Eviction (D-01) ====================
 
     public long getUsedMemoryBytes() {
         return Math.max(0L, usedMemoryBytes.get());
@@ -93,11 +203,17 @@ public class InMemoryStore implements AutoCloseable {
     }
 
     private void checkNoEvictionLimit(long additionalBytes) {
-        if (config == null) return;
+        if (config == null || additionalBytes <= 0) return;
         long limit = config.getMaxMemoryBytes();
         if (limit <= 0 || config.getEvictionPolicy() != EvictionPolicy.NOEVICTION) return;
         evictExpiredKeys();
-        if (getUsedMemoryBytes() + additionalBytes > limit) {
+        long projected;
+        try {
+            projected = Math.addExact(getUsedMemoryBytes(), additionalBytes);
+        } catch (ArithmeticException e) {
+            throw new RedisException.OutOfMemoryException();
+        }
+        if (projected > limit) {
             throw new RedisException.OutOfMemoryException();
         }
     }
@@ -126,7 +242,7 @@ public class InMemoryStore implements AutoCloseable {
 
         String victimKey = null;
         StoredEntry victimEntry = null;
-        long now = System.currentTimeMillis();
+        long now = clock.millis();
 
         List<Map.Entry<String, StoredEntry>> candidates = new ArrayList<>();
         List<Map.Entry<String, StoredEntry>> fallback = new ArrayList<>();
@@ -234,7 +350,7 @@ public class InMemoryStore implements AutoCloseable {
     }
 
     public void set(String key, String value, long ttlMillis) {
-        long expiresAt = ttlMillis > 0 ? System.currentTimeMillis() + ttlMillis : StoredEntry.NO_EXPIRY;
+        long expiresAt = ttlMillis > 0 ? addExpirySafe(clock.millis(), ttlMillis) : StoredEntry.NO_EXPIRY;
         synchronized (mutationLock) {
             StoredEntry newEntry = new StoredEntry(DataType.STRING, value, expiresAt);
             long newBytes = MemoryEstimator.estimateKey(key, newEntry);
@@ -259,10 +375,10 @@ public class InMemoryStore implements AutoCloseable {
                 oldVal = (String) existing.getValue();
             }
             if (onlyIfAbsent && existing != null) {
-                return new SetResult(false, oldVal);
+                return new SetResult(false, oldVal, StoredEntry.NO_EXPIRY);
             }
             if (onlyIfExists && existing == null) {
-                return new SetResult(false, oldVal);
+                return new SetResult(false, oldVal, StoredEntry.NO_EXPIRY);
             }
             long finalExpiry = keepTtl && existing != null ? existing.getExpiresAtMillis() : expiresAtMillis;
             StoredEntry newEntry = new StoredEntry(DataType.STRING, value, finalExpiry);
@@ -272,7 +388,7 @@ public class InMemoryStore implements AutoCloseable {
             putEntry(key, newEntry);
             enforceMemoryPolicy(key);
             bumpVersion(key);
-            return new SetResult(true, oldVal);
+            return new SetResult(true, oldVal, finalExpiry);
         }
     }
 
@@ -306,21 +422,22 @@ public class InMemoryStore implements AutoCloseable {
 
     public void mset(List<String> keysAndValues) {
         synchronized (mutationLock) {
-            long totalDelta = 0L;
+            // Track final value per key so duplicate keys in the same MSET are accounted accurately
+            Map<String, String> effective = new LinkedHashMap<>();
             for (int i = 0; i < keysAndValues.size(); i += 2) {
-                String k = keysAndValues.get(i);
-                String v = keysAndValues.get(i + 1);
-                StoredEntry temp = new StoredEntry(DataType.STRING, v, StoredEntry.NO_EXPIRY);
-                long newBytes = MemoryEstimator.estimateKey(k, temp);
-                StoredEntry prev = getActiveEntry(k, false);
+                effective.put(keysAndValues.get(i), keysAndValues.get(i + 1));
+            }
+            long totalDelta = 0L;
+            for (Map.Entry<String, String> kv : effective.entrySet()) {
+                StoredEntry temp = new StoredEntry(DataType.STRING, kv.getValue(), StoredEntry.NO_EXPIRY);
+                long newBytes = MemoryEstimator.estimateKey(kv.getKey(), temp);
+                StoredEntry prev = getActiveEntry(kv.getKey(), false);
                 totalDelta += newBytes - (prev == null ? 0L : prev.getEstimatedBytes());
             }
             checkNoEvictionLimit(totalDelta);
-            for (int i = 0; i < keysAndValues.size(); i += 2) {
-                String k = keysAndValues.get(i);
-                String v = keysAndValues.get(i + 1);
-                putEntry(k, new StoredEntry(DataType.STRING, v, StoredEntry.NO_EXPIRY));
-                bumpVersion(k);
+            for (Map.Entry<String, String> kv : effective.entrySet()) {
+                putEntry(kv.getKey(), new StoredEntry(DataType.STRING, kv.getValue(), StoredEntry.NO_EXPIRY));
+                bumpVersion(kv.getKey());
             }
             enforceMemoryPolicy(null);
         }
@@ -344,7 +461,11 @@ public class InMemoryStore implements AutoCloseable {
             if (entry.getType() != DataType.STRING) throw new WrongTypeException();
             String val = (String) entry.getValue();
             if (updateExpiry) {
-                putEntry(key, new StoredEntry(DataType.STRING, val, newExpiresAtMillis));
+                if (newExpiresAtMillis != StoredEntry.NO_EXPIRY && newExpiresAtMillis <= clock.millis()) {
+                    removeKey(key);
+                } else {
+                    putEntry(key, new StoredEntry(DataType.STRING, val, newExpiresAtMillis));
+                }
                 bumpVersion(key);
             }
             return val;
@@ -382,10 +503,8 @@ public class InMemoryStore implements AutoCloseable {
         String v = get(key);
         if (v == null || v.isEmpty()) return "";
         int len = v.length();
-        int from = start < 0 ? len + start : start;
-        int to = end < 0 ? len + end : end;
-        from = Math.max(0, from);
-        to = Math.min(len - 1, to);
+        int from = Math.max(0, start < 0 ? len + start : start);
+        int to = Math.min(len - 1, end < 0 ? len + end : end);
         if (from > to || from >= len) return "";
         return v.substring(from, to + 1);
     }
@@ -417,8 +536,11 @@ public class InMemoryStore implements AutoCloseable {
                 }
             }
             String updated = sb.toString();
-            putEntry(key, new StoredEntry(DataType.STRING, updated, exp));
-            enforceMemoryPolicy();
+            StoredEntry newEntry = new StoredEntry(DataType.STRING, updated, exp);
+            long delta = MemoryEstimator.estimateKey(key, newEntry) - (existing == null ? 0L : existing.getEstimatedBytes());
+            checkNoEvictionLimit(delta);
+            putEntry(key, newEntry);
+            enforceMemoryPolicy(key);
             bumpVersion(key);
             return updated.length();
         }
@@ -448,8 +570,12 @@ public class InMemoryStore implements AutoCloseable {
             } catch (ArithmeticException e) {
                 throw new IllegalArgumentException("ERR increment or decrement would overflow");
             }
-            putEntry(key, new StoredEntry(DataType.STRING, Long.toString(next), exp));
-            enforceMemoryPolicy();
+            StoredEntry newEntry = new StoredEntry(DataType.STRING, Long.toString(next), exp);
+            long byteDelta = MemoryEstimator.estimateKey(key, newEntry)
+                    - (existing == null ? 0L : existing.getEstimatedBytes());
+            checkNoEvictionLimit(byteDelta);
+            putEntry(key, newEntry);
+            enforceMemoryPolicy(key);
             bumpVersion(key);
             return next;
         }
@@ -476,8 +602,12 @@ public class InMemoryStore implements AutoCloseable {
             if (Double.isNaN(next) || Double.isInfinite(next)) {
                 throw new IllegalArgumentException("ERR increment would produce NaN or Infinity");
             }
-            putEntry(key, new StoredEntry(DataType.STRING, formatDouble(next), exp));
-            enforceMemoryPolicy();
+            StoredEntry newEntry = new StoredEntry(DataType.STRING, formatDouble(next), exp);
+            long byteDelta = MemoryEstimator.estimateKey(key, newEntry)
+                    - (existing == null ? 0L : existing.getEstimatedBytes());
+            checkNoEvictionLimit(byteDelta);
+            putEntry(key, newEntry);
+            enforceMemoryPolicy(key);
             bumpVersion(key);
             return next;
         }
@@ -487,7 +617,7 @@ public class InMemoryStore implements AutoCloseable {
 
     public int delete(List<String> keys) {
         int removed = 0;
-        long now = System.currentTimeMillis();
+        long now = clock.millis();
         synchronized (mutationLock) {
             for (String key : keys) {
                 StoredEntry prev = removeKey(key);
@@ -544,8 +674,16 @@ public class InMemoryStore implements AutoCloseable {
                 throw new IllegalArgumentException("ERR no such key");
             }
             if (oldKey.equals(newKey)) return;
+            StoredEntry targetExisting = getActiveEntry(newKey, false);
+            long newKeyBytes = entry.getEstimatedBytes()
+                    - MemoryEstimator.stringBytes(oldKey)
+                    + MemoryEstimator.stringBytes(newKey);
+            long delta = newKeyBytes - entry.getEstimatedBytes()
+                    - (targetExisting == null ? 0L : targetExisting.getEstimatedBytes());
+            checkNoEvictionLimit(delta);
             removeKey(oldKey);
             putEntry(newKey, entry);
+            enforceMemoryPolicy(newKey);
             bumpVersion(oldKey);
             bumpVersion(newKey);
         }
@@ -560,8 +698,11 @@ public class InMemoryStore implements AutoCloseable {
             if (getActiveEntry(newKey, false) != null) {
                 return false;
             }
+            long delta = MemoryEstimator.stringBytes(newKey) - MemoryEstimator.stringBytes(oldKey);
+            checkNoEvictionLimit(delta);
             removeKey(oldKey);
             putEntry(newKey, entry);
+            enforceMemoryPolicy(newKey);
             bumpVersion(oldKey);
             bumpVersion(newKey);
             return true;
@@ -570,7 +711,7 @@ public class InMemoryStore implements AutoCloseable {
 
     public List<String> keys(String pattern) {
         Pattern compiled = Pattern.compile(globToRegex(pattern));
-        long now = System.currentTimeMillis();
+        long now = clock.millis();
         List<String> matched = new ArrayList<>();
         for (Map.Entry<String, StoredEntry> e : data.entrySet()) {
             if (e.getValue().isExpired(now)) {
@@ -602,7 +743,7 @@ public class InMemoryStore implements AutoCloseable {
         StoredEntry entry = getActiveEntry(key, false);
         if (entry == null) return -2;
         if (!entry.hasExpiry()) return -1;
-        return Math.max(0, entry.getExpiresAtMillis() - System.currentTimeMillis());
+        return Math.max(0, entry.getExpiresAtMillis() - clock.millis());
     }
 
     public long ttl(String key) {
@@ -625,14 +766,14 @@ public class InMemoryStore implements AutoCloseable {
         if (ttlMillis <= 0) {
             return delete(List.of(key)) > 0;
         }
-        return expireAt(key, System.currentTimeMillis() + ttlMillis);
+        return expireAt(key, addExpirySafe(clock.millis(), ttlMillis));
     }
 
     public boolean expireAt(String key, long expiresAtMillis) {
         synchronized (mutationLock) {
             StoredEntry existing = getActiveEntry(key, false);
             if (existing == null) return false;
-            if (expiresAtMillis <= System.currentTimeMillis()) {
+            if (!replayMode && expiresAtMillis <= clock.millis()) {
                 removeKey(key);
             } else {
                 putEntry(key, new StoredEntry(existing.getType(), existing.getValue(), expiresAtMillis));
@@ -654,7 +795,7 @@ public class InMemoryStore implements AutoCloseable {
 
     public long countVolatileKeys() {
         long count = 0;
-        long now = System.currentTimeMillis();
+        long now = clock.millis();
         for (StoredEntry e : data.values()) {
             if (!e.isExpired(now) && e.hasExpiry()) {
                 count++;
@@ -666,31 +807,33 @@ public class InMemoryStore implements AutoCloseable {
     // ==================== List Commands ====================
 
     public int rpush(String key, List<String> values) {
-        synchronized (mutationLock) {
-            StoredEntry entry = getOrCreateListEntry(key);
-            Deque<String> list = asList(entry);
-            for (String v : values) {
-                list.addLast(v);
-            }
-            int size = list.size();
-            refreshEntryMemory(key, entry);
-            enforceMemoryPolicy();
-            bumpVersion(key);
-            notifyListWaiters(key, entry, list);
-            return size;
-        }
+        return pushList(key, values, false);
     }
 
     public int lpush(String key, List<String> values) {
+        return pushList(key, values, true);
+    }
+
+    private int pushList(String key, List<String> values, boolean toLeft) {
         synchronized (mutationLock) {
-            StoredEntry entry = getOrCreateListEntry(key);
+            StoredEntry existing = getTypedEntry(key, DataType.LIST, true);
+            long delta = existing == null
+                    ? MemoryEstimator.ENTRY_OVERHEAD + MemoryEstimator.stringBytes(key) + MemoryEstimator.COLLECTION_BASE
+                    : 0L;
+            for (String v : values) {
+                delta += MemoryEstimator.ELEMENT_OVERHEAD + MemoryEstimator.stringBytes(v);
+            }
+            checkNoEvictionLimit(delta);
+
+            StoredEntry entry = existing != null ? existing : createAndPutListEntry(key);
             Deque<String> list = asList(entry);
             for (String v : values) {
-                list.addFirst(v);
+                if (toLeft) list.addFirst(v);
+                else list.addLast(v);
             }
             int size = list.size();
             refreshEntryMemory(key, entry);
-            enforceMemoryPolicy();
+            enforceMemoryPolicy(key);
             bumpVersion(key);
             notifyListWaiters(key, entry, list);
             return size;
@@ -769,12 +912,15 @@ public class InMemoryStore implements AutoCloseable {
             if (idx < 0 || idx >= items.size()) {
                 throw new IllegalArgumentException("ERR index out of range");
             }
+            long delta = MemoryEstimator.stringBytes(value) - MemoryEstimator.stringBytes(items.get(idx));
+            checkNoEvictionLimit(delta);
+
             items.set(idx, value);
             Deque<String> deque = asList(entry);
             deque.clear();
             deque.addAll(items);
             refreshEntryMemory(key, entry);
-            enforceMemoryPolicy();
+            enforceMemoryPolicy(key);
             bumpVersion(key);
         }
     }
@@ -887,7 +1033,24 @@ public class InMemoryStore implements AutoCloseable {
 
     public int hset(String key, Map<String, String> fieldValues) {
         synchronized (mutationLock) {
-            StoredEntry entry = getOrCreateHashEntry(key);
+            StoredEntry existing = getTypedEntry(key, DataType.HASH, true);
+            Map<String, String> existingMap = existing == null ? Map.of() : asHash(existing);
+            long delta = existing == null
+                    ? MemoryEstimator.ENTRY_OVERHEAD + MemoryEstimator.stringBytes(key) + MemoryEstimator.HASH_BASE
+                    : 0L;
+            for (Map.Entry<String, String> fv : fieldValues.entrySet()) {
+                String oldVal = existingMap.get(fv.getKey());
+                if (oldVal == null) {
+                    delta += MemoryEstimator.ELEMENT_OVERHEAD
+                            + MemoryEstimator.stringBytes(fv.getKey())
+                            + MemoryEstimator.stringBytes(fv.getValue());
+                } else {
+                    delta += MemoryEstimator.stringBytes(fv.getValue()) - MemoryEstimator.stringBytes(oldVal);
+                }
+            }
+            checkNoEvictionLimit(delta);
+
+            StoredEntry entry = existing != null ? existing : createAndPutHashEntry(key);
             Map<String, String> map = asHash(entry);
             int added = 0;
             for (Map.Entry<String, String> fv : fieldValues.entrySet()) {
@@ -896,7 +1059,7 @@ public class InMemoryStore implements AutoCloseable {
                 }
             }
             refreshEntryMemory(key, entry);
-            enforceMemoryPolicy();
+            enforceMemoryPolicy(key);
             bumpVersion(key);
             return added;
         }
@@ -984,9 +1147,8 @@ public class InMemoryStore implements AutoCloseable {
 
     public long hincrBy(String key, String field, long delta) {
         synchronized (mutationLock) {
-            StoredEntry entry = getOrCreateHashEntry(key);
-            Map<String, String> map = asHash(entry);
-            String cur = map.get(field);
+            StoredEntry existing = getTypedEntry(key, DataType.HASH, true);
+            String cur = existing == null ? null : asHash(existing).get(field);
             long base = 0L;
             if (cur != null) {
                 try {
@@ -996,9 +1158,14 @@ public class InMemoryStore implements AutoCloseable {
                 }
             }
             long next = Math.addExact(base, delta);
-            map.put(field, Long.toString(next));
+            String nextStr = Long.toString(next);
+            long byteDelta = computeHashFieldDelta(key, existing, field, cur, nextStr);
+            checkNoEvictionLimit(byteDelta);
+
+            StoredEntry entry = existing != null ? existing : createAndPutHashEntry(key);
+            asHash(entry).put(field, nextStr);
             refreshEntryMemory(key, entry);
-            enforceMemoryPolicy();
+            enforceMemoryPolicy(key);
             bumpVersion(key);
             return next;
         }
@@ -1006,9 +1173,8 @@ public class InMemoryStore implements AutoCloseable {
 
     public double hincrByFloat(String key, String field, double delta) {
         synchronized (mutationLock) {
-            StoredEntry entry = getOrCreateHashEntry(key);
-            Map<String, String> map = asHash(entry);
-            String cur = map.get(field);
+            StoredEntry existing = getTypedEntry(key, DataType.HASH, true);
+            String cur = existing == null ? null : asHash(existing).get(field);
             double base = 0.0;
             if (cur != null) {
                 try {
@@ -1021,28 +1187,63 @@ public class InMemoryStore implements AutoCloseable {
             if (Double.isNaN(next) || Double.isInfinite(next)) {
                 throw new IllegalArgumentException("ERR increment would produce NaN or Infinity");
             }
-            map.put(field, formatDouble(next));
+            String nextStr = formatDouble(next);
+            long byteDelta = computeHashFieldDelta(key, existing, field, cur, nextStr);
+            checkNoEvictionLimit(byteDelta);
+
+            StoredEntry entry = existing != null ? existing : createAndPutHashEntry(key);
+            asHash(entry).put(field, nextStr);
             refreshEntryMemory(key, entry);
-            enforceMemoryPolicy();
+            enforceMemoryPolicy(key);
             bumpVersion(key);
             return next;
         }
+    }
+
+    private static long computeHashFieldDelta(String key, StoredEntry existing, String field,
+                                              String oldVal, String newVal) {
+        long delta = existing == null
+                ? MemoryEstimator.ENTRY_OVERHEAD + MemoryEstimator.stringBytes(key) + MemoryEstimator.HASH_BASE
+                : 0L;
+        if (oldVal == null) {
+            delta += MemoryEstimator.ELEMENT_OVERHEAD
+                    + MemoryEstimator.stringBytes(field)
+                    + MemoryEstimator.stringBytes(newVal);
+        } else {
+            delta += MemoryEstimator.stringBytes(newVal) - MemoryEstimator.stringBytes(oldVal);
+        }
+        return delta;
     }
 
     // ==================== Set Commands ====================
 
     public int sadd(String key, List<String> members) {
         synchronized (mutationLock) {
-            StoredEntry entry = getOrCreateSetEntry(key);
-            Set<String> set = asSet(entry);
-            int added = 0;
+            StoredEntry existing = getTypedEntry(key, DataType.SET, true);
+            Set<String> existingSet = existing == null ? Set.of() : asSet(existing);
+            Set<String> toAdd = new LinkedHashSet<>();
             for (String m : members) {
-                if (set.add(m)) added++;
+                if (!existingSet.contains(m)) {
+                    toAdd.add(m);
+                }
             }
+            if (toAdd.isEmpty()) {
+                return 0;
+            }
+            long delta = existing == null
+                    ? MemoryEstimator.ENTRY_OVERHEAD + MemoryEstimator.stringBytes(key) + MemoryEstimator.COLLECTION_BASE
+                    : 0L;
+            for (String m : toAdd) {
+                delta += MemoryEstimator.ELEMENT_OVERHEAD + MemoryEstimator.stringBytes(m);
+            }
+            checkNoEvictionLimit(delta);
+
+            StoredEntry entry = existing != null ? existing : createAndPutSetEntry(key);
+            asSet(entry).addAll(toAdd);
             refreshEntryMemory(key, entry);
-            enforceMemoryPolicy();
+            enforceMemoryPolicy(key);
             bumpVersion(key);
-            return added;
+            return toAdd.size();
         }
     }
 
@@ -1170,7 +1371,26 @@ public class InMemoryStore implements AutoCloseable {
 
     public int zadd(String key, List<SortedSet.Entry> entries) {
         synchronized (mutationLock) {
-            StoredEntry entry = getOrCreateZSetEntry(key);
+            StoredEntry existing = getTypedEntry(key, DataType.ZSET, true);
+            SortedSet existingZSet = existing == null ? null : asZSet(existing);
+            Set<String> newMembers = new HashSet<>();
+            for (SortedSet.Entry e : entries) {
+                if (Double.isNaN(e.score())) {
+                    throw new IllegalArgumentException("ERR resulting score is not a number (NaN)");
+                }
+                if (existingZSet == null || existingZSet.score(e.member()) == null) {
+                    newMembers.add(e.member());
+                }
+            }
+            long delta = existing == null
+                    ? MemoryEstimator.ENTRY_OVERHEAD + MemoryEstimator.stringBytes(key) + MemoryEstimator.ZSET_BASE
+                    : 0L;
+            for (String m : newMembers) {
+                delta += MemoryEstimator.ZSET_ELEMENT_OVERHEAD + MemoryEstimator.stringBytes(m);
+            }
+            checkNoEvictionLimit(delta);
+
+            StoredEntry entry = existing != null ? existing : createAndPutZSetEntry(key);
             SortedSet zset = asZSet(entry);
             int added = 0;
             for (SortedSet.Entry e : entries) {
@@ -1179,7 +1399,7 @@ public class InMemoryStore implements AutoCloseable {
                 }
             }
             refreshEntryMemory(key, entry);
-            enforceMemoryPolicy();
+            enforceMemoryPolicy(key);
             bumpVersion(key);
             return added;
         }
@@ -1254,12 +1474,25 @@ public class InMemoryStore implements AutoCloseable {
 
     public double zincrBy(String key, double delta, String member) {
         synchronized (mutationLock) {
-            StoredEntry entry = getOrCreateZSetEntry(key);
-            double next = asZSet(entry).incrementBy(member, delta);
+            StoredEntry existing = getTypedEntry(key, DataType.ZSET, true);
+            Double cur = existing == null ? null : asZSet(existing).score(member);
+            double next = (cur == null ? 0.0 : cur) + delta;
+            if (Double.isNaN(next)) {
+                throw new IllegalArgumentException("ERR resulting score is not a number (NaN)");
+            }
+            if (cur == null) {
+                long byteDelta = (existing == null
+                        ? MemoryEstimator.ENTRY_OVERHEAD + MemoryEstimator.stringBytes(key) + MemoryEstimator.ZSET_BASE
+                        : 0L) + MemoryEstimator.ZSET_ELEMENT_OVERHEAD + MemoryEstimator.stringBytes(member);
+                checkNoEvictionLimit(byteDelta);
+            }
+
+            StoredEntry entry = existing != null ? existing : createAndPutZSetEntry(key);
+            double res = asZSet(entry).incrementBy(member, delta);
             refreshEntryMemory(key, entry);
-            enforceMemoryPolicy();
+            enforceMemoryPolicy(key);
             bumpVersion(key);
-            return next;
+            return res;
         }
     }
 
@@ -1295,24 +1528,11 @@ public class InMemoryStore implements AutoCloseable {
         synchronized (mutationLock) {
             evictExpiredKeys();
             Map<String, StoredEntry> copy = new LinkedHashMap<>();
-            long now = System.currentTimeMillis();
+            long now = clock.millis();
             for (Map.Entry<String, StoredEntry> e : data.entrySet()) {
                 StoredEntry src = e.getValue();
                 if (src.isExpired(now)) continue;
-                Object clonedVal = switch (src.getType()) {
-                    case STRING -> src.getValue();
-                    case LIST -> new ArrayDeque<>(asList(src));
-                    case HASH -> new LinkedHashMap<>(asHash(src));
-                    case SET -> new LinkedHashSet<>(asSet(src));
-                    case ZSET -> {
-                        SortedSet zs = new SortedSet();
-                        for (SortedSet.Entry ze : asZSet(src).allEntries()) {
-                            zs.add(ze.member(), ze.score());
-                        }
-                        yield zs;
-                    }
-                };
-                copy.put(e.getKey(), new StoredEntry(src.getType(), clonedVal, src.getExpiresAtMillis(), src.getEstimatedBytes()));
+                copy.put(e.getKey(), cloneEntry(src));
             }
             return copy;
         }
@@ -1322,7 +1542,7 @@ public class InMemoryStore implements AutoCloseable {
         synchronized (mutationLock) {
             data.clear();
             usedMemoryBytes.set(0L);
-            long now = System.currentTimeMillis();
+            long now = clock.millis();
             for (Map.Entry<String, StoredEntry> e : entries.entrySet()) {
                 if (!e.getValue().isExpired(now)) {
                     putEntry(e.getKey(), e.getValue());
@@ -1344,7 +1564,7 @@ public class InMemoryStore implements AutoCloseable {
     }
 
     public int evictExpiredKeys() {
-        long now = System.currentTimeMillis();
+        long now = clock.millis();
         int evicted = 0;
         for (Map.Entry<String, StoredEntry> e : data.entrySet()) {
             if (e.getValue().isExpired(now) && removeEntry(e.getKey(), e.getValue())) {
@@ -1360,10 +1580,18 @@ public class InMemoryStore implements AutoCloseable {
 
     // ==================== Helpers ====================
 
+    private static long addExpirySafe(long nowMillis, long ttlMillis) {
+        try {
+            return Math.addExact(nowMillis, ttlMillis);
+        } catch (ArithmeticException e) {
+            throw new IllegalArgumentException("ERR invalid expire time");
+        }
+    }
+
     private StoredEntry getActiveEntry(String key, boolean touch) {
         StoredEntry entry = data.get(key);
         if (entry == null) return null;
-        if (entry.isExpired(System.currentTimeMillis())) {
+        if (!replayMode && entry.isExpired(clock.millis())) {
             if (removeEntry(key, entry) && metrics != null) {
                 metrics.onKeysExpired(1);
             }
@@ -1382,39 +1610,27 @@ public class InMemoryStore implements AutoCloseable {
         return entry;
     }
 
-    private StoredEntry getOrCreateListEntry(String key) {
-        StoredEntry entry = getTypedEntry(key, DataType.LIST, true);
-        if (entry == null) {
-            entry = new StoredEntry(DataType.LIST, new ArrayDeque<String>(), StoredEntry.NO_EXPIRY);
-            putEntry(key, entry);
-        }
+    private StoredEntry createAndPutListEntry(String key) {
+        StoredEntry entry = new StoredEntry(DataType.LIST, new ArrayDeque<String>(), StoredEntry.NO_EXPIRY);
+        putEntry(key, entry);
         return entry;
     }
 
-    private StoredEntry getOrCreateHashEntry(String key) {
-        StoredEntry entry = getTypedEntry(key, DataType.HASH, true);
-        if (entry == null) {
-            entry = new StoredEntry(DataType.HASH, new LinkedHashMap<String, String>(), StoredEntry.NO_EXPIRY);
-            putEntry(key, entry);
-        }
+    private StoredEntry createAndPutHashEntry(String key) {
+        StoredEntry entry = new StoredEntry(DataType.HASH, new LinkedHashMap<String, String>(), StoredEntry.NO_EXPIRY);
+        putEntry(key, entry);
         return entry;
     }
 
-    private StoredEntry getOrCreateSetEntry(String key) {
-        StoredEntry entry = getTypedEntry(key, DataType.SET, true);
-        if (entry == null) {
-            entry = new StoredEntry(DataType.SET, new LinkedHashSet<String>(), StoredEntry.NO_EXPIRY);
-            putEntry(key, entry);
-        }
+    private StoredEntry createAndPutSetEntry(String key) {
+        StoredEntry entry = new StoredEntry(DataType.SET, new LinkedHashSet<String>(), StoredEntry.NO_EXPIRY);
+        putEntry(key, entry);
         return entry;
     }
 
-    private StoredEntry getOrCreateZSetEntry(String key) {
-        StoredEntry entry = getTypedEntry(key, DataType.ZSET, true);
-        if (entry == null) {
-            entry = new StoredEntry(DataType.ZSET, new SortedSet(), StoredEntry.NO_EXPIRY);
-            putEntry(key, entry);
-        }
+    private StoredEntry createAndPutZSetEntry(String key) {
+        StoredEntry entry = new StoredEntry(DataType.ZSET, new SortedSet(), StoredEntry.NO_EXPIRY);
+        putEntry(key, entry);
         return entry;
     }
 
@@ -1472,8 +1688,9 @@ public class InMemoryStore implements AutoCloseable {
         }
     }
 
+    public record KeySnapshot(boolean existed, StoredEntry entry, long version) {}
     public record ListPopResult(String key, String value) {}
-    public record SetResult(boolean applied, String oldValue) {}
+    public record SetResult(boolean applied, String oldValue, long finalExpiresAtMillis) {}
     public record ScanResult(int nextCursor, List<String> keys) {}
     private record ListWaiter(CompletableFuture<ListPopResult> future, boolean fromLeft) {}
 
