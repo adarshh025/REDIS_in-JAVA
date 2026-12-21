@@ -9,15 +9,33 @@ import java.util.ArrayList;
 import java.util.List;
 
 /**
- * Streaming RESP2 parser with exact byte counting for replication offset tracking.
+ * Streaming RESP2 parser with exact byte counting and resource limits
+ * (max line length, max bulk size, max array length, max nesting depth).
  */
 public class RespParser {
 
+    public static final int DEFAULT_MAX_LINE_BYTES = 64 * 1024;
+    public static final int DEFAULT_MAX_BULK_BYTES = 16 * 1024 * 1024;
+    public static final int DEFAULT_MAX_ARRAY_ELEMENTS = 1_000_000;
+    public static final int DEFAULT_MAX_DEPTH = 16;
+
     private final InputStream in;
+    private final int maxLineBytes;
+    private final int maxBulkBytes;
+    private final int maxArrayElements;
+    private final int maxDepth;
     private long bytesRead;
 
     public RespParser(InputStream in) {
+        this(in, DEFAULT_MAX_BULK_BYTES, DEFAULT_MAX_DEPTH);
+    }
+
+    public RespParser(InputStream in, int maxBulkBytes, int maxDepth) {
         this.in = in;
+        this.maxLineBytes = DEFAULT_MAX_LINE_BYTES;
+        this.maxBulkBytes = maxBulkBytes;
+        this.maxArrayElements = DEFAULT_MAX_ARRAY_ELEMENTS;
+        this.maxDepth = maxDepth;
         this.bytesRead = 0;
     }
 
@@ -30,9 +48,16 @@ public class RespParser {
     }
 
     /**
-     * Reads the next RESP2 value, or returns {@code null} on clean EOF.
+     * Reads the next RESP2 value, or returns null on clean EOF.
      */
     public RespValue readValue() throws IOException {
+        return readValue(0);
+    }
+
+    private RespValue readValue(int depth) throws IOException {
+        if (depth > maxDepth) {
+            throw new IOException("ERR RESP array nesting depth exceeded limit (" + maxDepth + ")");
+        }
         int prefix = readByteOrEof();
         if (prefix == -1) {
             return null;
@@ -40,31 +65,31 @@ public class RespParser {
         return switch (prefix) {
             case '+' -> RespValue.simpleString(readLine());
             case '-' -> RespValue.error(readLine());
-            case ':' -> RespValue.integer(Long.parseLong(readLine()));
+            case ':' -> RespValue.integer(parseLongStrict(readLine()));
             case '$' -> readBulkString();
-            case '*' -> readArray();
+            case '*' -> readArray(depth);
             default -> throw new IOException("Unsupported RESP prefix byte: " + (char) prefix);
         };
     }
 
     /**
-     * Reads a bulk-encoded raw payload without a trailing CRLF (used for RDB full resync).
+     * Reads a bulk-encoded raw payload without a trailing CRLF (used for snapshot full resync).
      */
     public byte[] readRdbPayload() throws IOException {
         int prefix = readByteOrEof();
         if (prefix != '$') {
-            throw new IOException("Expected '$' for RDB payload, got: " + (char) prefix);
+            throw new IOException("Expected '$' for snapshot payload, got: " + (char) prefix);
         }
-        int length = Integer.parseInt(readLine());
-        if (length < 0) {
-            throw new IOException("Invalid RDB payload length: " + length);
+        int length = parseIntStrict(readLine());
+        if (length < 0 || length > Math.max(maxBulkBytes, 256 * 1024 * 1024)) {
+            throw new IOException("Invalid snapshot payload length: " + length);
         }
         return readExactBytes(length);
     }
 
     /**
      * Reads a RESP2 command (either an array of bulk strings or an inline command).
-     * Returns {@code null} on clean EOF.
+     * Returns null on clean EOF.
      */
     public ParsedCommand readCommand() throws IOException {
         long startOffset = bytesRead;
@@ -74,51 +99,92 @@ public class RespParser {
         }
         List<String> args;
         if (prefix == '*') {
-            RespValue array = readArray();
+            RespValue array = readArray(0);
             if (array.isNull() || array.asArray().isEmpty()) {
                 return new ParsedCommand(List.of(), (int) (bytesRead - startOffset));
             }
             args = new ArrayList<>(array.asArray().size());
             for (RespValue elem : array.asArray()) {
+                if (elem.isNull()) {
+                    throw new IOException("ERR Protocol error: null argument in command array");
+                }
                 args.add(elem.asString());
             }
         } else {
-            // Inline command support (useful for telnet / nc debugging)
             String rest = readLine();
             String fullLine = ((char) prefix) + rest;
             String trimmed = fullLine.trim();
             if (trimmed.isEmpty()) {
                 return new ParsedCommand(List.of(), (int) (bytesRead - startOffset));
             }
-            args = List.of(trimmed.split("\\s+"));
+            args = splitInlineArgs(trimmed);
         }
         return new ParsedCommand(args, (int) (bytesRead - startOffset));
     }
 
+    private static List<String> splitInlineArgs(String line) throws IOException {
+        List<String> result = new ArrayList<>();
+        StringBuilder cur = new StringBuilder();
+        boolean inQuotes = false;
+        char quoteChar = 0;
+
+        for (int i = 0; i < line.length(); i++) {
+            char c = line.charAt(i);
+            if (inQuotes) {
+                if (c == '\\' && i + 1 < line.length()) {
+                    cur.append(line.charAt(++i));
+                } else if (c == quoteChar) {
+                    inQuotes = false;
+                } else {
+                    cur.append(c);
+                }
+            } else {
+                if (Character.isWhitespace(c)) {
+                    if (cur.length() > 0) {
+                        result.add(cur.toString());
+                        cur.setLength(0);
+                    }
+                } else if (c == '"' || c == '\'') {
+                    inQuotes = true;
+                    quoteChar = c;
+                } else {
+                    cur.append(c);
+                }
+            }
+        }
+        if (inQuotes) {
+            throw new IOException("ERR Protocol error: unbalanced quotes in inline request");
+        }
+        if (cur.length() > 0) {
+            result.add(cur.toString());
+        }
+        return result;
+    }
+
     private RespValue readBulkString() throws IOException {
-        int length = Integer.parseInt(readLine());
+        int length = parseIntStrict(readLine());
         if (length == -1) {
             return RespValue.NULL_BULK;
         }
-        if (length < -1) {
-            throw new IOException("Invalid bulk string length: " + length);
+        if (length < -1 || length > maxBulkBytes) {
+            throw new IOException("ERR Protocol error: invalid bulk length " + length);
         }
         byte[] data = readExactBytes(length);
         expectCrlf();
         return RespValue.bulkBytes(data);
     }
 
-    private RespValue readArray() throws IOException {
-        int count = Integer.parseInt(readLine());
+    private RespValue readArray(int depth) throws IOException {
+        int count = parseIntStrict(readLine());
         if (count == -1) {
             return RespValue.NULL_ARRAY;
         }
-        if (count < -1) {
-            throw new IOException("Invalid array length: " + count);
+        if (count < -1 || count > maxArrayElements) {
+            throw new IOException("ERR Protocol error: invalid multibulk length " + count);
         }
-        List<RespValue> elements = new ArrayList<>(count);
+        List<RespValue> elements = new ArrayList<>(Math.min(count, 1024));
         for (int i = 0; i < count; i++) {
-            RespValue item = readValue();
+            RespValue item = readValue(depth + 1);
             if (item == null) {
                 throw new EOFException("Unexpected EOF while reading RESP array element " + i);
             }
@@ -158,7 +224,7 @@ public class RespParser {
     }
 
     private String readLine() throws IOException {
-        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        ByteArrayOutputStream out = new ByteArrayOutputStream(Math.min(128, maxLineBytes));
         while (true) {
             int b = readRequiredByte();
             if (b == '\r') {
@@ -167,6 +233,9 @@ public class RespParser {
                     throw new IOException("Expected '\\n' after '\\r' in RESP line");
                 }
                 return out.toString(StandardCharsets.UTF_8);
+            }
+            if (out.size() >= maxLineBytes) {
+                throw new IOException("ERR Protocol error: too big inline request");
             }
             out.write(b);
         }
@@ -177,6 +246,22 @@ public class RespParser {
         int n = readRequiredByte();
         if (r != '\r' || n != '\n') {
             throw new IOException("Expected CRLF terminator after bulk string");
+        }
+    }
+
+    private static int parseIntStrict(String s) throws IOException {
+        try {
+            return Integer.parseInt(s);
+        } catch (NumberFormatException e) {
+            throw new IOException("ERR Protocol error: invalid integer '" + s + "'", e);
+        }
+    }
+
+    private static long parseLongStrict(String s) throws IOException {
+        try {
+            return Long.parseLong(s);
+        } catch (NumberFormatException e) {
+            throw new IOException("ERR Protocol error: invalid integer '" + s + "'", e);
         }
     }
 
