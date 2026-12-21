@@ -1,0 +1,33 @@
+name: CI
+
+on:
+  push:
+    branches: [ main, feat/* ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: maven
+
+      - name: Build and run test suite
+        run: mvn -B clean verify
+
+      - name: Run benchmark smoke test
+        run: java -cp target/classes:target/test-classes com.adarsh.redis.benchmark.RedisBenchmark 1000
+
+      - name: Upload packaged JAR artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: redis-in-java-jar
+          path: target/redis-in-java.jar

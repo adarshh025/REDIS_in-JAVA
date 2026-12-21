@@ -4,7 +4,19 @@ services:
     container_name: redis-java-master
     ports:
       - "6379:6379"
-    command: ["--port", "6379"]
+    volumes:
+      - redis-data:/data
+    command:
+      - "--port"
+      - "6379"
+      - "--dir"
+      - "/data"
+      - "--appendonly"
+      - "yes"
+      - "--appendfsync"
+      - "everysec"
+      - "--snapshot"
+      - "yes"
 
   redis-replica:
     build: .
@@ -13,4 +25,14 @@ services:
       - redis-master
     ports:
       - "6380:6380"
-    command: ["--port", "6380", "--replicaof", "redis-master", "6379"]
+    command:
+      - "--port"
+      - "6380"
+      - "--replicaof"
+      - "redis-master"
+      - "6379"
+      - "--replica-read-only"
+      - "yes"
+
+volumes:
+  redis-data:
