@@ -40,7 +40,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import static org.junit.jupiter.api.Assertions.*;
 
 /**
- * Exhaustive regression suite for D-01 (collection noeviction), D-02 (absolute TTL persistence),
+ * Regression suite for D-01 (collection noeviction), D-02 (absolute TTL persistence),
  * D-03 (AOF failure consistency), and cross-feature interactions.
  */
 class DataIntegrityHardeningTest {
