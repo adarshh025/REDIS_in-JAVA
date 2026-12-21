@@ -86,12 +86,3 @@ redis-cli -p 6379 LRANGE tasks 0 -1
 redis-cli -p 6379 INFO replication
 ```
 
----
-
-## Screenshots
-
-### Live Master / Replica Demo (Windows Terminal Split Panes)
-![Redis in Java live master and replica demo](docs/images/live-demo-win.png)
-
-### Unit & Integration Tests (`mvn clean package`)
-![Redis in Java Maven build and test results](docs/images/test-results-win.png)
