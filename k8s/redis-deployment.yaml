@@ -1,0 +1,35 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: redis-in-java
+  labels:
+    app: redis-in-java
+    author: adarshh025
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: redis-in-java
+  template:
+    metadata:
+      labels:
+        app: redis-in-java
+    spec:
+      containers:
+        - name: redis-in-java
+          image: ghcr.io/adarshh025/redis-in-java:latest
+          args: ["--port", "6379"]
+          ports:
+            - containerPort: 6379
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: redis-in-java
+spec:
+  selector:
+    app: redis-in-java
+  ports:
+    - protocol: TCP
+      port: 6379
+      targetPort: 6379

@@ -1,0 +1,16 @@
+services:
+  redis-master:
+    build: .
+    container_name: redis-java-master
+    ports:
+      - "6379:6379"
+    command: ["--port", "6379"]
+
+  redis-replica:
+    build: .
+    container_name: redis-java-replica
+    depends_on:
+      - redis-master
+    ports:
+      - "6380:6380"
+    command: ["--port", "6380", "--replicaof", "redis-master", "6379"]

@@ -1,0 +1,13 @@
+target/
+*.class
+*.log
+*.jar
+*.rdb
+.idea/
+*.iml
+.vscode/
+.settings/
+.project
+.classpath
+.DS_Store
+Thumbs.db
